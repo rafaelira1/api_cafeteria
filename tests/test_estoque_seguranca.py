@@ -8,8 +8,10 @@ import secrets
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, text
+from sqlalchemy.orm import sessionmaker
 
-from estoque_api.main import app, estoque as dados_estoque
+from estoque_api.main import app
 
 
 CHAVE = secrets.token_urlsafe(32)
@@ -18,7 +20,14 @@ ROTAS_DE_DADOS = [
     ("GET", "/estoque"),
     ("GET", "/estoque/1"),
     ("POST", "/estoque/1/baixa"),
+    ("POST", "/estoque/1/estorno"),
 ]
+
+
+@pytest.fixture(autouse=True)
+def saldo(banco_do_estoque):
+    """Todo teste daqui usa o banco temporário do Estoque; saldo(product_id) lê o saldo."""
+    return banco_do_estoque
 
 
 @pytest.fixture
@@ -70,12 +79,13 @@ def test_ausente_e_errada_nao_se_distinguem(client):
     assert ausente.json() == errada.json()
 
 
-def test_baixa_sem_chave_nao_altera_o_saldo(client):
-    antes = dados_estoque[1]["quantity"]
+@pytest.mark.parametrize("operacao", ["baixa", "estorno"])
+def test_movimento_sem_chave_nao_altera_o_saldo(client, saldo, operacao):
+    antes = saldo(1)
 
-    client.post("/estoque/1/baixa", json={"quantity": 1})
+    client.post(f"/estoque/1/{operacao}", json={"quantity": 1})
 
-    assert dados_estoque[1]["quantity"] == antes
+    assert saldo(1) == antes
 
 
 def test_chave_vazia_no_ambiente_nao_deixa_passar_requisicao_sem_cabecalho(monkeypatch):
@@ -128,3 +138,111 @@ def test_subida_com_chave_valida(monkeypatch):
 
     with TestClient(app) as client:
         assert client.get("/health").status_code == 200
+
+
+# --- Baixa atômica e estorno (Estoque em SQLite) ---------------------------------
+
+
+def test_baixa_desconta_e_estorno_devolve(client, saldo):
+    headers = {CABECALHO: CHAVE}
+
+    baixa = client.post("/estoque/1/baixa", json={"quantity": 5}, headers=headers)
+    assert baixa.status_code == 200
+    assert baixa.json()["quantity"] == 35
+    assert saldo(1) == 35
+
+    estorno = client.post("/estoque/1/estorno", json={"quantity": 5}, headers=headers)
+    assert estorno.status_code == 200
+    assert estorno.json()["quantity"] == 40
+    assert saldo(1) == 40
+
+
+def test_baixa_maior_que_o_saldo_retorna_409_sem_alterar(client, saldo):
+    headers = {CABECALHO: CHAVE}
+
+    resposta = client.post("/estoque/1/baixa", json={"quantity": 41}, headers=headers)
+
+    assert resposta.status_code == 409
+    assert saldo(1) == 40
+
+
+def test_baixa_nunca_deixa_o_saldo_negativo(client, saldo):
+    # 40 doses: quatro baixas de 10 passam, a quinta é recusada e o saldo para em zero
+    headers = {CABECALHO: CHAVE}
+    codigos = [
+        client.post("/estoque/1/baixa", json={"quantity": 10}, headers=headers).status_code
+        for _ in range(5)
+    ]
+
+    assert codigos == [200, 200, 200, 200, 409]
+    assert saldo(1) == 0
+
+
+def test_baixa_de_todo_o_saldo_e_permitida(client, saldo):
+    headers = {CABECALHO: CHAVE}
+
+    resposta = client.post("/estoque/2/baixa", json={"quantity": 25}, headers=headers)
+
+    assert resposta.status_code == 200
+    assert resposta.json()["low_stock"] is True
+    assert saldo(2) == 0
+
+
+@pytest.mark.parametrize("operacao", ["baixa", "estorno"])
+def test_produto_inexistente_retorna_404(client, operacao):
+    resposta = client.post(
+        f"/estoque/99/{operacao}", json={"quantity": 1}, headers={CABECALHO: CHAVE}
+    )
+
+    assert resposta.status_code == 404
+
+
+@pytest.mark.parametrize("operacao", ["baixa", "estorno"])
+@pytest.mark.parametrize("quantidade", [0, -3])
+def test_quantidade_precisa_ser_positiva(client, saldo, operacao, quantidade):
+    resposta = client.post(
+        f"/estoque/1/{operacao}", json={"quantity": quantidade}, headers={CABECALHO: CHAVE}
+    )
+
+    assert resposta.status_code == 422
+    assert saldo(1) == 40
+
+
+def test_seed_nao_sobrescreve_um_banco_com_dados(saldo):
+    """O seed roda a cada subida; num banco que já tem dados ele não mexe em nada."""
+    import estoque_api.main as estoque_main
+    from estoque_api.database import seed
+
+    with estoque_main.SessionLocal() as db:
+        db.execute(text("UPDATE estoque SET quantity = 7 WHERE product_id = 1"))
+        db.commit()
+        seed(db)
+
+    assert saldo(1) == 7
+
+
+def test_subida_cria_e_popula_o_banco(monkeypatch, tmp_path):
+    """Disco efêmero do Render: com o banco vazio, o lifespan cria a tabela e o seed."""
+    import estoque_api.main as estoque_main
+    from estoque_api.database import get_db
+
+    engine = create_engine(
+        f"sqlite:///{tmp_path / 'vazio.db'}", connect_args={"check_same_thread": False}
+    )
+    factory = sessionmaker(bind=engine)
+
+    def override_db():
+        with factory() as db:
+            yield db
+
+    # banco novo e vazio, em vez do já semeado pela fixture
+    monkeypatch.setattr(estoque_main, "engine", engine)
+    monkeypatch.setattr(estoque_main, "SessionLocal", factory)
+    monkeypatch.setitem(app.dependency_overrides, get_db, override_db)
+    monkeypatch.setenv("SERVICE_API_KEY", CHAVE)
+
+    with TestClient(app) as client:
+        itens = client.get("/estoque", headers={CABECALHO: CHAVE}).json()
+
+    engine.dispose()
+    assert [item["product_id"] for item in itens] == [1, 2, 3]

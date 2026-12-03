@@ -1,3 +1,5 @@
+import logging
+
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -14,6 +16,8 @@ from app.schemas import (
     OrderUpdate,
 )
 
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/orders", tags=["Orders"])
 
@@ -62,6 +66,49 @@ def ensure_available(product: Product) -> None:
         )
 
 
+def salvar_pedido(db: Session, order: Order) -> Order:
+    db.add(order)
+    db.commit()
+    db.refresh(order)
+    return order
+
+
+def salvar_pedido_com_compensacao(
+    db: Session, order: Order, product_id: int, quantity: int
+) -> Order:
+    """Salva um pedido cuja baixa no Estoque já foi feita; se falhar, estorna a baixa.
+
+    Cafeteria e Estoque têm bancos separados, então não há transação única entre os
+    dois. A compensação mantém os sistemas coerentes: o pedido que não foi gravado
+    devolve ao Estoque a quantidade baixada. Se o próprio estorno falhar (Estoque
+    fora do ar entre as duas chamadas), o caso fica registrado em log para ajuste
+    manual, como previsto nos riscos do documento de arquitetura.
+    """
+    try:
+        return salvar_pedido(db, order)
+    except Exception as erro:
+        db.rollback()
+        logger.exception(
+            "Falha ao salvar o pedido do produto %s após a baixa; estornando %s unidade(s).",
+            product_id, quantity,
+        )
+        try:
+            estoque.estornar(product_id, quantity)
+        except HTTPException:
+            logger.error(
+                "ESTORNO FALHOU: produto %s, quantidade %s. "
+                "O Estoque ficou com a baixa de um pedido que não existe; ajuste manual necessário.",
+                product_id, quantity,
+            )
+            detail = "Não foi possível registrar o pedido."
+        else:
+            detail = "Não foi possível registrar o pedido; o estoque foi devolvido."
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=detail,
+        ) from erro
+
+
 @router.get("", response_model=list[OrderResponse], summary="Listar pedidos")
 def list_orders(
     order_status: OrderStatus | None = Query(default=None, alias="status"),
@@ -108,26 +155,20 @@ def create_order(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
+    # Tudo que pode recusar o pedido sem efeito colateral vem antes da baixa no
+    # Estoque: assim a única falha que exige compensação é a gravação do pedido.
     product = find_product(data.product_id, db)
     ensure_available(product)
-    if estoque.estoque_url():
-        # confere o estoque externo e depois desconta a quantidade do pedido
-        stock = estoque.consultar_estoque(product.id)
-        if stock["quantity"] < data.quantity:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=f"Estoque insuficiente de '{product.name}'.",
-            )
-        estoque.dar_baixa(product.id, data.quantity)
     order = Order(
         **data.model_dump(),
         total_amount=calculate_total(product, data.quantity),
         user_id=user.id,
     )
-    db.add(order)
-    db.commit()
-    db.refresh(order)
-    return order
+    if not estoque.estoque_url():
+        return salvar_pedido(db, order)
+    # Baixa atômica: sem saldo, o Estoque responde 409 e nada foi descontado.
+    estoque.dar_baixa(product.id, data.quantity)
+    return salvar_pedido_com_compensacao(db, order, product.id, data.quantity)
 
 
 @router.put(

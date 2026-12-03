@@ -210,3 +210,5 @@ def test_estoque_so_para_equipe(ambiente, monkeypatch):
 
     assert cliente(ambiente).get("/products/1/estoque").status_code == 401
     assert cliente(ambiente, 3).get("/products/1/estoque").status_code == 403
+    assert cliente(ambiente).get("/stock").status_code == 401
+    assert cliente(ambiente, 3).get("/stock").status_code == 403

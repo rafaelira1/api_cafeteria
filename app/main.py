@@ -42,6 +42,7 @@ app = FastAPI(
 
 app.include_router(products.router)
 app.include_router(stock.router)
+app.include_router(stock.painel)
 app.include_router(orders.router)
 app.include_router(auth.router)
 
