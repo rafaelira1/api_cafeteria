@@ -7,10 +7,13 @@ import pytest
 def estoque_settings_limpas():
     """get_estoque_settings é cacheada; nenhum teste herda a configuração do anterior."""
     from app.estoque import get_estoque_settings
+    from estoque_api.seguranca import get_service_key
 
     get_estoque_settings.cache_clear()
+    get_service_key.cache_clear()
     yield
     get_estoque_settings.cache_clear()
+    get_service_key.cache_clear()
 
 
 @pytest.fixture(autouse=True)

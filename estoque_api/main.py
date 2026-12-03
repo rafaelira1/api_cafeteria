@@ -1,14 +1,29 @@
+from contextlib import asynccontextmanager
 from datetime import datetime
 
-from fastapi import FastAPI, HTTPException, status
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, status
 from pydantic import BaseModel, Field
+
+from estoque_api.seguranca import exigir_chave_de_servico, get_service_key
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    del app
+    get_service_key()  # Refuse startup without a valid service key.
+    yield
 
 
 app = FastAPI(
     title="Estoque API",
     description="API de estoque usada pela Cafeteria API. Os dados ficam em memória.",
     version="1.0.0",
+    lifespan=lifespan,
 )
+
+# Todas as rotas de dados exigem X-Service-Key. Ficam fora dela: /health (probe do Render)
+# e /, /docs e /openapi.json (não expõem dados do estoque).
+router = APIRouter(dependencies=[Depends(exigir_chave_de_servico)])
 
 # o id bate com o id do produto na cafeteria
 estoque = {
@@ -47,17 +62,17 @@ def health():
     return {"status": "ok"}
 
 
-@app.get("/estoque")
+@router.get("/estoque")
 def listar():
     return [montar(product_id) for product_id in estoque]
 
 
-@app.get("/estoque/{product_id}")
+@router.get("/estoque/{product_id}")
 def consultar(product_id: int):
     return montar(product_id)
 
 
-@app.post("/estoque/{product_id}/baixa")
+@router.post("/estoque/{product_id}/baixa")
 def dar_baixa(product_id: int, data: Baixa):
     item = estoque.get(product_id)
     if item is None:
@@ -72,3 +87,6 @@ def dar_baixa(product_id: int, data: Baixa):
         )
     item["quantity"] -= data.quantity
     return montar(product_id)
+
+
+app.include_router(router)
