@@ -1,3 +1,4 @@
+import logging
 import os
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -8,6 +9,8 @@ from fastapi import HTTPException, status
 
 from app.auth.config import get_environment
 
+
+logger = logging.getLogger(__name__)
 
 SERVICE_KEY_HEADER = "X-Service-Key"
 SERVICE_KEY_MIN_LENGTH = 32
@@ -78,6 +81,16 @@ def chamar(method: str, path: str, **kwargs):
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Não foi possível falar com a API de estoque.",
         ) from error
+    if response.status_code in (401, 403):
+        # CUIDADO: logar só método, caminho e status; nunca a chave nem os cabeçalhos.
+        logger.error(
+            "Estoque recusou a chave de serviço: %s %s -> %s",
+            method, path, response.status_code,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Erro de configuração na integração com o estoque.",
+        )
     if response.status_code == 404:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -93,7 +106,21 @@ def chamar(method: str, path: str, **kwargs):
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail="A API de estoque respondeu com erro.",
         )
-    return response.json()
+    return _corpo_json(response, method, path)
+
+
+def _corpo_json(response: httpx.Response, method: str, path: str) -> dict:
+    try:
+        return response.json()
+    except ValueError as error:
+        logger.error(
+            "Estoque devolveu JSON inválido: %s %s -> %s",
+            method, path, response.status_code,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="A API de estoque devolveu uma resposta inválida.",
+        ) from error
 
 
 def consultar_estoque(product_id: int) -> dict:

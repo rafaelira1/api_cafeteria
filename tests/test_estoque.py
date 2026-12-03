@@ -8,7 +8,8 @@ from sqlalchemy.orm import sessionmaker
 
 from app.auth.config import get_auth_settings
 from app.database import Base, get_db
-from app.estoque import get_estoque_settings
+from app import estoque as cliente_estoque
+from app.estoque import EstoqueSettings, get_estoque_settings
 from app.main import app
 from app.models import Product
 from estoque_api.main import app as estoque_app, estoque as dados_estoque
@@ -149,3 +150,59 @@ def test_estoque_fora_do_ar(monkeypatch):
     monkeypatch.setattr(httpx, "request", falha)
     client = TestClient(app)
     assert client.get("/products/1/estoque").status_code == 503
+
+
+PEDIDO = {
+    "customer_name": "Teste",
+    "table_number": 1,
+    "payment_method": "Pix",
+    "quantity": 1,
+    "is_takeaway": False,
+    "product_id": 1,
+}
+
+
+def test_chave_de_servico_divergente_vira_502_sem_vazar_a_chave(monkeypatch, caplog):
+    chave_errada = secrets.token_urlsafe(32)
+    monkeypatch.setattr(
+        cliente_estoque,
+        "get_estoque_settings",
+        lambda: EstoqueSettings(base_url="https://estoque", service_key=chave_errada),
+    )
+    client = TestClient(app)
+
+    with caplog.at_level("ERROR"):
+        consulta = client.get("/products/1/estoque")
+        pedido = client.post("/orders", json=PEDIDO)
+
+    assert consulta.status_code == 502
+    assert pedido.status_code == 502
+    assert pedido.json()["detail"] == "Erro de configuração na integração com o estoque."
+    assert dados_estoque[1]["quantity"] == 40
+    assert "recusou a chave de serviço" in caplog.text
+    assert chave_errada not in caplog.text
+    assert CHAVE_DE_SERVICO not in caplog.text
+
+
+@pytest.mark.parametrize("codigo", [401, 403])
+def test_estoque_recusando_a_chave_vira_502(monkeypatch, codigo):
+    monkeypatch.setattr(httpx, "request", lambda *a, **k: httpx.Response(codigo))
+    client = TestClient(app)
+
+    response = client.get("/products/1/estoque")
+
+    assert response.status_code == 502
+    assert response.json()["detail"] == "Erro de configuração na integração com o estoque."
+
+
+def test_estoque_com_json_invalido_vira_502(monkeypatch, caplog):
+    monkeypatch.setattr(
+        httpx, "request", lambda *a, **k: httpx.Response(200, content=b"<html>nao e json")
+    )
+    client = TestClient(app)
+
+    with caplog.at_level("ERROR"):
+        response = client.get("/products/1/estoque")
+
+    assert response.status_code == 502
+    assert "JSON inválido" in caplog.text
