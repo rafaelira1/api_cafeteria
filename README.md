@@ -46,13 +46,15 @@ cafeteria-api/
 │   └── seed.py
 ├── estoque_api/
 │   ├── main.py
-│   └── requirements.txt
+│   ├── requirements.txt
+│   └── seguranca.py
 ├── tests/
 │   ├── conftest.py
 │   ├── test_api.py
 │   ├── test_auth.py
 │   ├── test_auth_setup.py
 │   ├── test_estoque.py
+│   ├── test_estoque_seguranca.py
 │   └── test_permissions.py
 ├── .env.example
 ├── .gitignore
@@ -74,10 +76,11 @@ py -m venv .venv
 python -m pip install -r requirements.txt
 Copy-Item .env.example .env
 python -c "import secrets; from dotenv import set_key; set_key('.env', 'AUTH_JWT_SECRET', secrets.token_urlsafe(48))"
+python -c "import secrets; from dotenv import set_key; set_key('.env', 'SERVICE_API_KEY', secrets.token_urlsafe(32))"
 python -m uvicorn app.main:app --reload --env-file .env
 ```
 
-Copie e gere a chave somente na primeira configuração. Preserve um `.env` existente. Os scripts `run.bat` e `run.sh` exigem que as variáveis já estejam exportadas no ambiente; os comandos acima carregam o arquivo explicitamente.
+Copie e gere as chaves (`AUTH_JWT_SECRET` e `SERVICE_API_KEY`) somente na primeira configuração. Preserve um `.env` existente. Os scripts `run.bat` e `run.sh` exigem que as variáveis já estejam exportadas no ambiente; os comandos acima carregam o arquivo explicitamente.
 
 ## Como executar no Linux ou macOS
 
@@ -87,6 +90,7 @@ source .venv/bin/activate
 python -m pip install -r requirements.txt
 cp .env.example .env
 python -c "import secrets; from dotenv import set_key; set_key('.env', 'AUTH_JWT_SECRET', secrets.token_urlsafe(48))"
+python -c "import secrets; from dotenv import set_key; set_key('.env', 'SERVICE_API_KEY', secrets.token_urlsafe(32))"
 python -m uvicorn app.main:app --reload --env-file .env
 ```
 
@@ -344,7 +348,8 @@ Execute os comandos de instalação e configuração acima na pasta que contém 
 | `AUTH_LOGIN_MAX_ATTEMPTS` | `5` tentativas por IP por janela, por padrão. |
 | `AUTH_LOGIN_WINDOW_SECONDS` | Janela de `60` segundos por padrão. |
 | `DATABASE_URL` | Opcional; utiliza o SQLite existente em `sqlite:///./cafeteria.db` por padrão. |
-| `ESTOQUE_API_URL` | URL base da API de estoque. Vazia desliga a integração; em produção, aponta para a URL HTTPS do serviço de estoque. |
+| `ESTOQUE_API_URL` | URL base da API de estoque. Em `development`, vazia desliga a integração. Em produção é obrigatória e deve ser HTTPS; sem ela a cafeteria não inicia. |
+| `SERVICE_API_KEY` | Chave compartilhada entre a cafeteria e o estoque, enviada no cabeçalho `X-Service-Key`. Obrigatória no estoque e, na cafeteria, sempre que `ESTOQUE_API_URL` estiver preenchida. Mínimo de 32 caracteres ASCII, sem espaços; use o **mesmo valor** nos dois serviços. Gere com `python -c "import secrets; print(secrets.token_urlsafe(32))"`. Nunca versione nem registre em log. |
 | `DEMO_USERS_ENABLED` | `false` por padrão. Com `true`, habilita o bootstrap dos usuários de demonstração na inicialização. |
 | `DEMO_ADMIN_EMAIL` | Email da conta admin de demonstração; obrigatório quando o bootstrap está habilitado. |
 | `DEMO_ADMIN_PASSWORD` | Senha da conta admin de demonstração, com 12 a 128 caracteres. |
@@ -474,14 +479,14 @@ def alterar(user: User = Depends(get_current_user)):
 
 A cafeteria consulta uma segunda API, a `estoque_api` (pasta `estoque_api/`), que guarda a quantidade de ingredientes de cada produto. Os dados dela ficam em memória e o id do estoque é o mesmo id do produto.
 
-Para rodar as duas APIs localmente, em dois terminais:
+Para rodar as duas APIs localmente, em dois terminais (as duas leem a mesma `SERVICE_API_KEY` do `.env`):
 
 ```bash
-python -m uvicorn estoque_api.main:app --port 8001
+python -m uvicorn estoque_api.main:app --port 8001 --env-file .env
 python -m uvicorn app.main:app --reload --env-file .env
 ```
 
-A variável `ESTOQUE_API_URL` aponta para a API de estoque (`http://127.0.0.1:8001` no `.env.example`). Se ela estiver vazia a integração fica desligada e a cafeteria funciona como antes.
+A variável `ESTOQUE_API_URL` aponta para a API de estoque (`http://127.0.0.1:8001` no `.env.example`). Em `development`, se ela estiver vazia a integração fica desligada e a cafeteria funciona como antes. Em produção ela é obrigatória.
 
 Onde a cafeteria usa o estoque:
 
@@ -490,6 +495,25 @@ Onde a cafeteria usa o estoque:
 - Se a API de estoque estiver fora do ar, retorna `503`.
 
 Endpoints da API de estoque: `GET /estoque`, `GET /estoque/{product_id}` e `POST /estoque/{product_id}/baixa` com `{"quantity": 2}`.
+
+### Chave de serviço
+
+Todas as rotas de dados do estoque exigem o cabeçalho `X-Service-Key` com o valor de `SERVICE_API_KEY`; a cafeteria o envia em toda chamada. Ficam públicos apenas `/health` (verificação do Render) e `/`, `/docs` e `/openapi.json`, que não expõem dados do estoque. O estoque recusa iniciar sem uma chave válida. A cafeteria também, sempre que a integração estiver ligada (`ESTOQUE_API_URL` preenchida); em produção a URL é obrigatória e deve ser HTTPS, porque a chave viaja em cabeçalho.
+
+| Situação | Resposta |
+| --- | --- |
+| Chamada direta ao estoque sem a chave, vazia ou errada | `401 Unauthorized` (mesma mensagem nos três casos) |
+| Estoque recusa a chave enviada pela cafeteria (valores diferentes nos dois serviços) | `502 Bad Gateway`, "Erro de configuração na integração com o estoque"; o log registra método, caminho e status, nunca a chave |
+| Estoque devolve corpo que não é JSON | `502 Bad Gateway` |
+
+```bash
+# sem a chave: 401
+curl -i http://127.0.0.1:8001/estoque
+
+# com a chave: 200 (lê o valor do .env para a sessão, sem exibi-lo)
+SERVICE_API_KEY=$(python -c "from dotenv import dotenv_values; print(dotenv_values('.env')['SERVICE_API_KEY'])")
+curl -i -H "X-Service-Key: $SERVICE_API_KEY" http://127.0.0.1:8001/estoque
+```
 
 Exemplo, após entrar como staff ou admin e preparar `$JAR` conforme o fluxo de autenticação:
 
@@ -529,6 +553,7 @@ Na página **Environment** da cafeteria, configure:
 | `AUTH_JWT_SECRET` | Chave aleatória em base64url, gerada com o comando abaixo. |
 | `DATABASE_URL` | `sqlite:///./cafeteria.db` |
 | `ESTOQUE_API_URL` | `https://cafeteria-estoque.onrender.com` |
+| `SERVICE_API_KEY` | A chave de serviço gerada abaixo. Deve ser idêntica à do serviço de estoque. |
 | `DEMO_USERS_ENABLED` | `true` |
 | `DEMO_ADMIN_EMAIL`, `DEMO_ADMIN_PASSWORD` | Email e senha da conta admin de demonstração. |
 | `DEMO_STAFF_EMAIL`, `DEMO_STAFF_PASSWORD` | Email e senha da conta staff de demonstração. |
@@ -540,7 +565,7 @@ Para gerar a chave, execute localmente com o ambiente virtual ativo e copie some
 python -c "import secrets; print(secrets.token_urlsafe(48))"
 ```
 
-No PowerShell, também pode usar `..venvScriptspython.exe` no lugar de `python`. A origem deve ser a URL base da cafeteria, sem `/` final ou caminho; a URL do estoque também deve ser somente a base, sem `/estoque`. O serviço de estoque atual não exige essas variáveis de autenticação. Depois de salvar os valores no painel, faça um novo deploy para aplicá-los.
+No PowerShell, também pode usar `..venvScriptspython.exe` no lugar de `python`. A origem deve ser a URL base da cafeteria, sem `/` final ou caminho; a URL do estoque também deve ser somente a base, sem `/estoque`. O serviço de estoque só precisa de `SERVICE_API_KEY`, com o mesmo valor da cafeteria; configure-a também na página **Environment** dele. Gere a chave com `python -c "import secrets; print(secrets.token_urlsafe(32))"` e cadastre-a nos dois serviços **antes** de publicar: sem ela nenhum dos dois inicia. Depois de salvar os valores no painel, faça um novo deploy para aplicá-los.
 
 ### Como testar a versão publicada
 
