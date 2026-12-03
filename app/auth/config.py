@@ -5,10 +5,24 @@ import re
 from dataclasses import dataclass, field
 from functools import lru_cache
 from ipaddress import ip_address
+from typing import Literal
 from urllib.parse import urlsplit
 
 
 LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+Environment = Literal["production", "development"]
+
+
+def get_environment() -> Environment:
+    """Read AUTH_ENVIRONMENT, the single switch between production and development.
+
+    Defaults to production so a missing variable never relaxes a safety check.
+    """
+    environment = os.getenv("AUTH_ENVIRONMENT", "production")
+    if environment == "production" or environment == "development":
+        return environment
+    raise RuntimeError("AUTH_ENVIRONMENT deve ser production ou development.")
 
 
 def _valid_hostname(hostname: str) -> bool:
@@ -93,9 +107,7 @@ class AuthSettings:
 
 @lru_cache
 def get_auth_settings() -> AuthSettings:
-    environment = os.getenv("AUTH_ENVIRONMENT", "production")
-    if environment not in {"production", "development"}:
-        raise RuntimeError("AUTH_ENVIRONMENT deve ser production ou development.")
+    environment = get_environment()
     insecure = os.getenv("AUTH_ALLOW_INSECURE_HTTP", "false").lower()
     if insecure not in {"true", "false"}:
         raise RuntimeError("AUTH_ALLOW_INSECURE_HTTP deve ser true ou false.")
