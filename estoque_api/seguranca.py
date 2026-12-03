@@ -1,3 +1,10 @@
+"""Autenticação serviço-a-serviço da Estoque API.
+
+Só a Cafeteria conhece a SERVICE_API_KEY, e toda rota de dados do Estoque exige que
+ela venha no cabeçalho X-Service-Key. A mesma regra de formato existe em
+app/estoque.py de propósito: os serviços são publicados separadamente e o Estoque
+não instala o pacote da Cafeteria.
+"""
 import hmac
 import os
 from functools import lru_cache
@@ -11,13 +18,14 @@ SERVICE_KEY_MIN_LENGTH = 32
 
 @lru_cache
 def get_service_key() -> bytes:
-    """Return SERVICE_API_KEY or refuse to start; the value never enters an error message.
+    """Lê e valida SERVICE_API_KEY uma única vez; o lifespan a chama na subida.
 
-    The same rule lives in app/estoque.py on purpose: the two services are deployed
-    independently and the Estoque does not install the Cafeteria package.
+    Chave inválida levanta RuntimeError, e o serviço não sobe. A mensagem cita só o
+    nome da variável, nunca o valor. O retorno é bytes porque é assim que
+    exigir_chave_de_servico() a compara.
     """
     key = os.getenv("SERVICE_API_KEY", "")
-    if len(key) < SERVICE_KEY_MIN_LENGTH or not key.isascii() or not key.isprintable() or " " in key:
+    if not _chave_tem_formato_valido(key):
         raise RuntimeError(
             f"Configure SERVICE_API_KEY com pelo menos {SERVICE_KEY_MIN_LENGTH} caracteres "
             "ASCII, sem espaços (gere com secrets.token_urlsafe(32))."
@@ -28,18 +36,35 @@ def get_service_key() -> bytes:
 def exigir_chave_de_servico(
     x_service_key: str | None = Header(default=None, alias=SERVICE_KEY_HEADER),
 ) -> None:
-    """Allow the request only when it carries the shared service key.
+    """Dependência FastAPI: deixa passar só requisições com a chave de serviço correta.
 
-    Missing, empty and wrong keys get the same 401, so a caller learns nothing about
-    which part failed. The comparison is constant-time.
-
-    CUIDADO: a missing header must be rejected here, before the comparison. Defaulting
-    it to "" would make compare_digest(b"", b"") true whenever SERVICE_API_KEY is empty.
+    Chave ausente, vazia ou errada recebe o mesmo 401 com a mesma mensagem, para
+    quem chama não descobrir qual das três falhou.
     """
-    if not x_service_key or not hmac.compare_digest(
-        x_service_key.encode("utf-8"), get_service_key()
-    ):
+    # CUIDADO: o cabeçalho ausente ou vazio precisa ser recusado aqui, antes da
+    # comparação. Com default="" e SERVICE_API_KEY vazia, compare_digest(b"", b"")
+    # seria verdadeiro e qualquer requisição passaria (falha S1 do levantamento).
+    if not x_service_key or not _e_a_chave_correta(x_service_key):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Chave de serviço ausente ou inválida.",
         )
+
+
+def _e_a_chave_correta(recebida: str) -> bool:
+    """Compara em tempo constante, para o tempo de resposta não revelar a chave aos poucos."""
+    return hmac.compare_digest(recebida.encode("utf-8"), get_service_key())
+
+
+def _chave_tem_formato_valido(key: str) -> bool:
+    """Pelo menos 32 caracteres ASCII imprimíveis, sem espaço.
+
+    Não exige base64url de propósito: o generateValue do Render gera base64 comum
+    (com + / =), e essa exigência impediria o serviço de subir.
+    """
+    return (
+        len(key) >= SERVICE_KEY_MIN_LENGTH
+        and key.isascii()
+        and key.isprintable()
+        and " " not in key
+    )
