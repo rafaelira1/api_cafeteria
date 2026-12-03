@@ -16,6 +16,17 @@ from app.estoque import estoque_url, get_estoque_settings
 from app.models import Order, Product, User, UserRole
 
 
+def proibir_acesso_ao_banco(monkeypatch):
+    """Faz o teste falhar se a subida chegar a criar tabelas.
+
+    Prova que a configuração inválida é recusada antes de o banco ser tocado.
+    """
+    def must_not_create_tables(**_):
+        raise AssertionError("An invalid configuration must stop before touching the database")
+
+    monkeypatch.setattr(Base.metadata, "create_all", must_not_create_tables)
+
+
 @pytest.fixture
 def demo_database(tmp_path):
     engine = create_engine(
@@ -119,6 +130,8 @@ def test_startup_adds_user_table_and_preserves_existing_products_and_orders(tmp_
     assert "users" not in inspect(temp_engine).get_table_names()
 
     monkeypatch.setenv("AUTH_JWT_SECRET", secrets.token_urlsafe(48))
+    # development: este teste não usa o Estoque; em production a Cafeteria
+    # exigiria ESTOQUE_API_URL e SERVICE_API_KEY na subida.
     monkeypatch.setenv("AUTH_ENVIRONMENT", "development")
     monkeypatch.setenv("AUTH_ALLOW_INSECURE_HTTP", "false")
     monkeypatch.setenv("AUTH_ALLOWED_ORIGINS", "https://testserver")
@@ -153,11 +166,7 @@ def test_startup_fails_without_signing_key_before_initializing_database(monkeypa
 
     monkeypatch.delenv("AUTH_JWT_SECRET", raising=False)
     get_auth_settings.cache_clear()
-
-    def must_not_create_tables(**_):
-        raise AssertionError("An invalid configuration must stop before touching the database")
-
-    monkeypatch.setattr(Base.metadata, "create_all", must_not_create_tables)
+    proibir_acesso_ao_banco(monkeypatch)
     try:
         with pytest.raises(RuntimeError, match="AUTH_JWT_SECRET"):
             with TestClient(main.app):
@@ -166,8 +175,12 @@ def test_startup_fails_without_signing_key_before_initializing_database(monkeypa
         get_auth_settings.cache_clear()
 
 
+# --- Validação da integração com o Estoque na subida (frente B, item B3) -----------
+
+
 @pytest.fixture
 def estoque_em_producao(monkeypatch):
+    """Produção com tudo válido; cada teste estraga uma única variável."""
     monkeypatch.setenv("AUTH_JWT_SECRET", secrets.token_urlsafe(48))
     monkeypatch.setenv("AUTH_ENVIRONMENT", "production")
     monkeypatch.setenv("AUTH_ALLOW_INSECURE_HTTP", "false")
@@ -179,6 +192,7 @@ def estoque_em_producao(monkeypatch):
     get_auth_settings.cache_clear()
 
 
+# Valor recusado usado para provar que a mensagem de erro não ecoa o segredo.
 SEGREDO_CURTO = "segredo-curto-demais"
 
 
@@ -203,11 +217,7 @@ def test_startup_fails_in_production_with_invalid_estoque_integration(
         estoque_em_producao.delenv(variavel)
     else:
         estoque_em_producao.setenv(variavel, valor)
-
-    def must_not_create_tables(**_):
-        raise AssertionError("An invalid configuration must stop before touching the database")
-
-    estoque_em_producao.setattr(Base.metadata, "create_all", must_not_create_tables)
+    proibir_acesso_ao_banco(estoque_em_producao)
 
     with pytest.raises(RuntimeError, match=trecho_do_erro) as erro:
         with TestClient(main.app):

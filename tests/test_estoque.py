@@ -9,12 +9,13 @@ from sqlalchemy.orm import sessionmaker
 from app.auth.config import get_auth_settings
 from app.database import Base, get_db
 from app import estoque as cliente_estoque
-from app.estoque import EstoqueSettings, get_estoque_settings
+from app.estoque import EstoqueSettings
 from app.main import app
 from app.models import Product
 from estoque_api.main import app as estoque_app, estoque as dados_estoque
 
 
+# Mesma chave nos dois lados: a Cafeteria a envia e o Estoque (mock abaixo) a confere.
 CHAVE_DE_SERVICO = secrets.token_urlsafe(32)
 # cabeçalhos de cada chamada que a Cafeteria fez ao Estoque, na ordem
 cabecalhos_enviados: list[dict] = []
@@ -29,7 +30,6 @@ def banco_e_estoque(tmp_path, monkeypatch):
     monkeypatch.setenv("ESTOQUE_API_URL", "https://estoque")
     monkeypatch.setenv("SERVICE_API_KEY", CHAVE_DE_SERVICO)
     get_auth_settings.cache_clear()
-    get_estoque_settings.cache_clear()
     cabecalhos_enviados.clear()
 
     test_engine = create_engine(
@@ -73,7 +73,6 @@ def banco_e_estoque(tmp_path, monkeypatch):
     app.dependency_overrides.pop(get_db, None)
     test_engine.dispose()
     get_auth_settings.cache_clear()
-    get_estoque_settings.cache_clear()
 
 
 def test_produto_com_estoque():
@@ -152,6 +151,8 @@ def test_estoque_fora_do_ar(monkeypatch):
     assert client.get("/products/1/estoque").status_code == 503
 
 
+# --- Falhas de contrato com o Estoque (frente B, item B4) -------------------------
+
 PEDIDO = {
     "customer_name": "Teste",
     "table_number": 1,
@@ -163,6 +164,9 @@ PEDIDO = {
 
 
 def test_chave_de_servico_divergente_vira_502_sem_vazar_a_chave(monkeypatch, caplog):
+    # Cafeteria e Estoque leem o mesmo ambiente neste teste; a divergência é
+    # injetada só do lado da Cafeteria, e a app do Estoque (servida pelo mock de
+    # httpx) a recusa com 401, como faria em produção.
     chave_errada = secrets.token_urlsafe(32)
     monkeypatch.setattr(
         cliente_estoque,
@@ -178,7 +182,7 @@ def test_chave_de_servico_divergente_vira_502_sem_vazar_a_chave(monkeypatch, cap
     assert consulta.status_code == 502
     assert pedido.status_code == 502
     assert pedido.json()["detail"] == "Erro de configuração na integração com o estoque."
-    assert dados_estoque[1]["quantity"] == 40
+    assert dados_estoque[1]["quantity"] == 40  # o pedido falhou antes de qualquer baixa
     assert "recusou a chave de serviço" in caplog.text
     assert chave_errada not in caplog.text
     assert CHAVE_DE_SERVICO not in caplog.text
@@ -186,6 +190,7 @@ def test_chave_de_servico_divergente_vira_502_sem_vazar_a_chave(monkeypatch, cap
 
 @pytest.mark.parametrize("codigo", [401, 403])
 def test_estoque_recusando_a_chave_vira_502(monkeypatch, codigo):
+    # Simula a resposta do Estoque sem depender do mock: só o status importa aqui.
     monkeypatch.setattr(httpx, "request", lambda *a, **k: httpx.Response(codigo))
     client = TestClient(app)
 

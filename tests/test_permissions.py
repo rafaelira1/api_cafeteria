@@ -33,6 +33,8 @@ PRODUTO = {
 @pytest.fixture
 def ambiente(tmp_path, monkeypatch):
     monkeypatch.setenv("AUTH_JWT_SECRET", secrets.token_urlsafe(48))
+    # development: estes testes não usam o Estoque; em production a Cafeteria
+    # exigiria ESTOQUE_API_URL e SERVICE_API_KEY na subida.
     monkeypatch.setenv("AUTH_ENVIRONMENT", "development")
     monkeypatch.setenv("AUTH_ALLOW_INSECURE_HTTP", "false")
     monkeypatch.setenv("AUTH_ALLOWED_ORIGINS", "https://testserver")
