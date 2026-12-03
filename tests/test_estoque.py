@@ -8,9 +8,15 @@ from sqlalchemy.orm import sessionmaker
 
 from app.auth.config import get_auth_settings
 from app.database import Base, get_db
+from app.estoque import get_estoque_settings
 from app.main import app
 from app.models import Product
 from estoque_api.main import app as estoque_app, estoque as dados_estoque
+
+
+CHAVE_DE_SERVICO = secrets.token_urlsafe(32)
+# cabeçalhos de cada chamada que a Cafeteria fez ao Estoque, na ordem
+cabecalhos_enviados: list[dict] = []
 
 
 @pytest.fixture(autouse=True)
@@ -19,8 +25,11 @@ def banco_e_estoque(tmp_path, monkeypatch):
     monkeypatch.setenv("AUTH_ENVIRONMENT", "production")
     monkeypatch.setenv("AUTH_ALLOW_INSECURE_HTTP", "false")
     monkeypatch.setenv("AUTH_ALLOWED_ORIGINS", "https://testserver")
-    monkeypatch.setenv("ESTOQUE_API_URL", "http://estoque")
+    monkeypatch.setenv("ESTOQUE_API_URL", "https://estoque")
+    monkeypatch.setenv("SERVICE_API_KEY", CHAVE_DE_SERVICO)
     get_auth_settings.cache_clear()
+    get_estoque_settings.cache_clear()
+    cabecalhos_enviados.clear()
 
     test_engine = create_engine(
         f"sqlite:///{tmp_path / 'estoque.db'}",
@@ -52,7 +61,8 @@ def banco_e_estoque(tmp_path, monkeypatch):
 
     def request(method, url, **kwargs):
         kwargs.pop("timeout", None)
-        return fake.request(method, url.replace("http://estoque", ""), **kwargs)
+        cabecalhos_enviados.append(dict(kwargs.get("headers") or {}))
+        return fake.request(method, url.replace("https://estoque", ""), **kwargs)
 
     monkeypatch.setattr(httpx, "request", request)
     antes = {k: v["quantity"] for k, v in dados_estoque.items()}
@@ -62,6 +72,7 @@ def banco_e_estoque(tmp_path, monkeypatch):
     app.dependency_overrides.pop(get_db, None)
     test_engine.dispose()
     get_auth_settings.cache_clear()
+    get_estoque_settings.cache_clear()
 
 
 def test_produto_com_estoque():
@@ -73,6 +84,13 @@ def test_produto_com_estoque():
     assert body["name"] == "Café Expresso"
     assert body["stock"]["quantity"] == 40
     assert body["can_sell"] is True
+
+
+def test_chamada_ao_estoque_envia_a_chave_de_servico():
+    client = TestClient(app)
+    client.get("/products/1/estoque")
+
+    assert cabecalhos_enviados == [{"X-Service-Key": CHAVE_DE_SERVICO}]
 
 
 def test_produto_sem_estoque_nao_pode_vender():

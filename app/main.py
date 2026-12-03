@@ -11,6 +11,7 @@ from app.database import (
     migrate_order_user_id,
     migrate_product_description,
 )
+from app.estoque import get_estoque_settings
 from app.routers import auth, orders, products, stock
 from app.seed import populate_database
 
@@ -19,6 +20,7 @@ from app.seed import populate_database
 async def lifespan(app: FastAPI):
     del app
     get_auth_settings()  # Refuse startup without a strong key and explicit origins.
+    get_estoque_settings()  # Refuse startup in production without a valid Estoque setup.
     Base.metadata.create_all(bind=engine)
     migrate_product_description()
     migrate_order_user_id()

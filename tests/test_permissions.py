@@ -33,7 +33,7 @@ PRODUTO = {
 @pytest.fixture
 def ambiente(tmp_path, monkeypatch):
     monkeypatch.setenv("AUTH_JWT_SECRET", secrets.token_urlsafe(48))
-    monkeypatch.setenv("AUTH_ENVIRONMENT", "production")
+    monkeypatch.setenv("AUTH_ENVIRONMENT", "development")
     monkeypatch.setenv("AUTH_ALLOW_INSECURE_HTTP", "false")
     monkeypatch.setenv("AUTH_ALLOWED_ORIGINS", "https://testserver")
     monkeypatch.delenv("ESTOQUE_API_URL", raising=False)

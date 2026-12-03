@@ -12,6 +12,7 @@ from app.auth.config import get_auth_settings
 from app.auth.dependencies import get_current_user
 from app.create_demo_users import _secure_password, create_demo_users
 from app.database import Base
+from app.estoque import estoque_url, get_estoque_settings
 from app.models import Order, Product, User, UserRole
 
 
@@ -118,9 +119,10 @@ def test_startup_adds_user_table_and_preserves_existing_products_and_orders(tmp_
     assert "users" not in inspect(temp_engine).get_table_names()
 
     monkeypatch.setenv("AUTH_JWT_SECRET", secrets.token_urlsafe(48))
-    monkeypatch.setenv("AUTH_ENVIRONMENT", "production")
+    monkeypatch.setenv("AUTH_ENVIRONMENT", "development")
     monkeypatch.setenv("AUTH_ALLOW_INSECURE_HTTP", "false")
     monkeypatch.setenv("AUTH_ALLOWED_ORIGINS", "https://testserver")
+    monkeypatch.delenv("ESTOQUE_API_URL", raising=False)
     get_auth_settings.cache_clear()
     monkeypatch.setattr(database, "engine", temp_engine)
     monkeypatch.setattr(database, "SessionLocal", factory)
@@ -162,3 +164,81 @@ def test_startup_fails_without_signing_key_before_initializing_database(monkeypa
                 pass
     finally:
         get_auth_settings.cache_clear()
+
+
+@pytest.fixture
+def estoque_em_producao(monkeypatch):
+    monkeypatch.setenv("AUTH_JWT_SECRET", secrets.token_urlsafe(48))
+    monkeypatch.setenv("AUTH_ENVIRONMENT", "production")
+    monkeypatch.setenv("AUTH_ALLOW_INSECURE_HTTP", "false")
+    monkeypatch.setenv("AUTH_ALLOWED_ORIGINS", "https://testserver")
+    monkeypatch.setenv("ESTOQUE_API_URL", "https://estoque")
+    monkeypatch.setenv("SERVICE_API_KEY", secrets.token_urlsafe(32))
+    get_auth_settings.cache_clear()
+    yield monkeypatch
+    get_auth_settings.cache_clear()
+
+
+SEGREDO_CURTO = "segredo-curto-demais"
+
+
+@pytest.mark.parametrize(
+    ("variavel", "valor", "trecho_do_erro"),
+    [
+        ("ESTOQUE_API_URL", None, "ESTOQUE_API_URL"),
+        ("ESTOQUE_API_URL", "", "ESTOQUE_API_URL"),
+        ("ESTOQUE_API_URL", "http://estoque", "HTTPS"),
+        ("SERVICE_API_KEY", None, "SERVICE_API_KEY"),
+        ("SERVICE_API_KEY", "", "SERVICE_API_KEY"),
+        ("SERVICE_API_KEY", SEGREDO_CURTO, "SERVICE_API_KEY"),
+        ("SERVICE_API_KEY", "a" * 20 + " " + "b" * 20, "SERVICE_API_KEY"),
+    ],
+)
+def test_startup_fails_in_production_with_invalid_estoque_integration(
+    estoque_em_producao, variavel, valor, trecho_do_erro
+):
+    from app import main
+
+    if valor is None:
+        estoque_em_producao.delenv(variavel)
+    else:
+        estoque_em_producao.setenv(variavel, valor)
+
+    def must_not_create_tables(**_):
+        raise AssertionError("An invalid configuration must stop before touching the database")
+
+    estoque_em_producao.setattr(Base.metadata, "create_all", must_not_create_tables)
+
+    with pytest.raises(RuntimeError, match=trecho_do_erro) as erro:
+        with TestClient(main.app):
+            pass
+    assert SEGREDO_CURTO not in str(erro.value)
+
+
+def test_estoque_integration_is_off_in_development_without_url(monkeypatch):
+    monkeypatch.setenv("AUTH_ENVIRONMENT", "development")
+    monkeypatch.delenv("ESTOQUE_API_URL", raising=False)
+    monkeypatch.delenv("SERVICE_API_KEY", raising=False)
+
+    assert get_estoque_settings() is None
+    assert estoque_url() is None
+
+
+def test_estoque_integration_in_development_with_url_still_requires_the_key(monkeypatch):
+    monkeypatch.setenv("AUTH_ENVIRONMENT", "development")
+    monkeypatch.setenv("ESTOQUE_API_URL", "http://127.0.0.1:8001")
+    monkeypatch.delenv("SERVICE_API_KEY", raising=False)
+
+    with pytest.raises(RuntimeError, match="SERVICE_API_KEY"):
+        get_estoque_settings()
+
+
+def test_estoque_settings_never_expose_the_key_in_repr(estoque_em_producao):
+    chave = secrets.token_urlsafe(32)
+    estoque_em_producao.setenv("SERVICE_API_KEY", chave)
+
+    settings = get_estoque_settings()
+
+    assert settings is not None
+    assert settings.base_url == "https://estoque"
+    assert chave not in repr(settings)
