@@ -4,6 +4,20 @@ import pytest
 
 
 @pytest.fixture(autouse=True)
+def estoque_settings_limpas():
+    """As duas configurações da chave são cacheadas (lru_cache); limpar antes e depois
+    impede que um teste herde a configuração lida pelo anterior."""
+    from app.estoque import get_estoque_settings
+    from estoque_api.seguranca import get_service_key
+
+    get_estoque_settings.cache_clear()
+    get_service_key.cache_clear()
+    yield
+    get_estoque_settings.cache_clear()
+    get_service_key.cache_clear()
+
+
+@pytest.fixture(autouse=True)
 def crud_auth_environment(request, monkeypatch):
     """Configure startup for existing CRUD tests without authenticating those routes."""
     if request.path.name != "test_api.py":
@@ -12,9 +26,12 @@ def crud_auth_environment(request, monkeypatch):
     from app.auth.config import get_auth_settings
 
     monkeypatch.setenv("AUTH_JWT_SECRET", secrets.token_urlsafe(48))
-    monkeypatch.setenv("AUTH_ENVIRONMENT", "production")
+    # development: estes testes não usam o Estoque; em production a Cafeteria
+    # exigiria ESTOQUE_API_URL e SERVICE_API_KEY na subida.
+    monkeypatch.setenv("AUTH_ENVIRONMENT", "development")
     monkeypatch.setenv("AUTH_ALLOW_INSECURE_HTTP", "false")
     monkeypatch.setenv("AUTH_ALLOWED_ORIGINS", "https://testserver")
+    monkeypatch.delenv("ESTOQUE_API_URL", raising=False)
     get_auth_settings.cache_clear()
     yield
     get_auth_settings.cache_clear()
