@@ -2,7 +2,8 @@
 
 Este módulo é a única fronteira entre a Cafeteria e o Estoque: sabe onde o Estoque
 está, como se autenticar nele e como traduzir as respostas dele em erros HTTP da
-Cafeteria. As rotas usam só estoque_url(), consultar_estoque() e dar_baixa().
+Cafeteria. As rotas usam só estoque_url(), listar_estoque(), consultar_estoque(),
+dar_baixa() e estornar().
 """
 import logging
 import os
@@ -105,15 +106,25 @@ def estoque_url() -> str | None:
 # --- Operações no Estoque ----------------------------------------------------------
 
 
+def listar_estoque() -> list[dict]:
+    return chamar("GET", "/estoque")
+
+
 def consultar_estoque(product_id: int) -> dict:
     return chamar("GET", f"/estoque/{product_id}")
 
 
 def dar_baixa(product_id: int, quantity: int) -> dict:
+    """Baixa atômica: o Estoque responde 409 (vira 409 aqui) se não houver saldo."""
     return chamar("POST", f"/estoque/{product_id}/baixa", json={"quantity": quantity})
 
 
-def chamar(method: str, path: str, **kwargs) -> dict:
+def estornar(product_id: int, quantity: int) -> dict:
+    """Devolve ao Estoque uma quantidade já baixada (compensação de um pedido não salvo)."""
+    return chamar("POST", f"/estoque/{product_id}/estorno", json={"quantity": quantity})
+
+
+def chamar(method: str, path: str, **kwargs):
     """Faz uma chamada autenticada ao Estoque e devolve o corpo JSON.
 
     Cada etapa converte sua própria falha num HTTPException da Cafeteria:

@@ -1,6 +1,44 @@
 import secrets
 
 import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+
+@pytest.fixture
+def banco_do_estoque(tmp_path, monkeypatch):
+    """Banco SQLite temporário da Estoque API, já com o seed (café com 40 doses).
+
+    Substitui o get_db das rotas e também o engine/SessionLocal que o lifespan usa,
+    para nenhum teste criar ou alterar o estoque.db real. Devolve saldo(product_id).
+    """
+    import estoque_api.main as estoque_main
+    from estoque_api.database import Base, ItemEstoque, get_db, seed
+
+    engine = create_engine(
+        f"sqlite:///{tmp_path / 'estoque_api.db'}",
+        connect_args={"check_same_thread": False},
+    )
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+    with factory() as db:
+        seed(db)
+
+    def override_db():
+        with factory() as db:
+            yield db
+
+    estoque_main.app.dependency_overrides[get_db] = override_db
+    monkeypatch.setattr(estoque_main, "engine", engine)
+    monkeypatch.setattr(estoque_main, "SessionLocal", factory)
+
+    def saldo(product_id: int) -> int:
+        with factory() as db:
+            return db.get(ItemEstoque, product_id).quantity
+
+    yield saldo
+    estoque_main.app.dependency_overrides.pop(get_db, None)
+    engine.dispose()
 
 
 @pytest.fixture(autouse=True)

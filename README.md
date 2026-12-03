@@ -45,6 +45,7 @@ cafeteria-api/
 │   ├── schemas.py
 │   └── seed.py
 ├── estoque_api/
+│   ├── database.py
 │   ├── main.py
 │   ├── requirements.txt
 │   └── seguranca.py
@@ -60,6 +61,7 @@ cafeteria-api/
 ├── .gitignore
 ├── .python-version
 ├── README.md
+├── render.yaml
 ├── requirements.txt
 ├── requirements-dev.txt
 ├── run.bat
@@ -140,6 +142,7 @@ Um produto pode estar relacionado a vários pedidos. Um pedido referencia exatam
 | `GET` | `/products` | Listar todos os produtos | `200 OK` |
 | `GET` | `/products/{id}` | Mostrar um produto | `200 OK` |
 | `GET` | `/products/{id}/estoque` | Consultar produto e estoque externo, como staff ou admin | `200 OK` |
+| `GET` | `/stock` | Painel de estoque de todos os produtos, como staff ou admin | `200 OK` |
 | `POST` | `/products` | Criar um produto | `201 Created` |
 | `PUT` | `/products/{id}` | Substituir todos os dados de um produto | `200 OK` |
 | `PATCH` | `/products/{id}` | Editar campos específicos de um produto | `200 OK` |
@@ -157,7 +160,9 @@ Possíveis respostas de erro:
 - `401 Unauthorized`: sem login.
 - `403 Forbidden`: perfil sem permissão ou CSRF inválido.
 - `404 Not Found`: produto ou pedido inexistente.
-- `409 Conflict`: tentativa de apagar um produto que possui pedidos vinculados.
+- `409 Conflict`: tentativa de apagar um produto que possui pedidos vinculados, ou pedido com estoque insuficiente.
+- `500 Internal Server Error`: pedido não gravado depois da baixa no estoque; a quantidade é devolvida por estorno (ver [Consistência entre cafeteria e estoque](#consistência-entre-cafeteria-e-estoque)).
+- `502 Bad Gateway` / `503 Service Unavailable`: falha de configuração ou indisponibilidade da API de estoque.
 - `422 Unprocessable Entity`: corpo JSON ausente, incompleto ou com valores inválidos.
 
 ## Permissões
@@ -477,7 +482,7 @@ def alterar(user: User = Depends(get_current_user)):
 
 ## Integração com a API de estoque
 
-A cafeteria consulta uma segunda API, a `estoque_api` (pasta `estoque_api/`), que guarda a quantidade de ingredientes de cada produto. Os dados dela ficam em memória e o id do estoque é o mesmo id do produto.
+A cafeteria consulta uma segunda API, a `estoque_api` (pasta `estoque_api/`), que guarda a quantidade de ingredientes de cada produto. Ela tem banco próprio, separado da cafeteria: um SQLite em `estoque.db` (variável `ESTOQUE_DATABASE_URL`, padrão `sqlite:///./estoque.db`). Na subida, o serviço cria a tabela e, se ela estiver vazia, insere o estoque inicial. O id do estoque é o mesmo id do produto.
 
 Para rodar as duas APIs localmente, em dois terminais (as duas leem a mesma `SERVICE_API_KEY` do `.env`):
 
@@ -491,10 +496,27 @@ A variável `ESTOQUE_API_URL` aponta para a API de estoque (`http://127.0.0.1:80
 Onde a cafeteria usa o estoque:
 
 - `GET /products/{id}/estoque`: busca o produto no banco local e o estoque na API externa, e devolve os dois juntos com o campo `can_sell` (produto ativo no cardápio e com estoque maior que zero).
-- `POST /orders`: antes de criar o pedido consulta o estoque (`GET /estoque/{id}`) e depois desconta a quantidade (`POST /estoque/{id}/baixa`). Com estoque insuficiente retorna `409`.
+- `GET /stock` (staff e admin): painel com o saldo de todos os produtos (`product_id`, `name`, `ingredient`, `quantity`, `unit`, `low_stock`).
+- `POST /orders`: valida o produto, dá baixa no estoque (`POST /estoque/{id}/baixa`) e só então grava o pedido. Com estoque insuficiente retorna `409` e nada é descontado.
 - Se a API de estoque estiver fora do ar, retorna `503`.
 
-Endpoints da API de estoque: `GET /estoque`, `GET /estoque/{product_id}` e `POST /estoque/{product_id}/baixa` com `{"quantity": 2}`.
+Endpoints da API de estoque: `GET /estoque`, `GET /estoque/{product_id}`, `POST /estoque/{product_id}/baixa` e `POST /estoque/{product_id}/estorno`, os dois últimos com `{"quantity": 2}`.
+
+### Consistência entre cafeteria e estoque
+
+Cada serviço tem o seu banco, então não existe uma transação única entre os dois. A consistência vem de duas peças:
+
+- **Baixa atômica.** O estoque desconta com uma única instrução, `UPDATE estoque SET quantity = quantity - :q WHERE product_id = :id AND quantity >= :q`. Se nenhuma linha for afetada, responde `409` (ou `404` se o produto não existe). Não há consulta prévia ao saldo, então dois pedidos simultâneos nunca deixam o saldo negativo.
+- **Estorno como compensação.** Tudo que pode recusar o pedido sem efeito colateral (login, CSRF, produto, disponibilidade) é validado antes da baixa. A única falha que sobra depois dela é a gravação do pedido. Nesse caso a cafeteria desfaz a transação local, chama `POST /estoque/{id}/estorno` com a mesma quantidade e responde `500` ("Não foi possível registrar o pedido; o estoque foi devolvido.").
+
+| Situação no `POST /orders` | Resposta | Estoque |
+| --- | --- | --- |
+| Saldo suficiente e pedido gravado | `201 Created` | Quantidade descontada |
+| Saldo insuficiente | `409 Conflict` | Inalterado |
+| Pedido não gravado após a baixa | `500` | Devolvido pelo estorno |
+| Pedido não gravado e estorno também falha | `500` | Fica baixado; o log registra `ESTORNO FALHOU: produto X, quantidade Y` para ajuste manual |
+
+O último caso só ocorre se o estoque cair entre a baixa e o estorno. Fila e retentativa ficam fora do escopo, como descrito nos riscos do documento de arquitetura.
 
 ### Chave de serviço
 
@@ -519,6 +541,7 @@ Exemplo, após entrar como staff ou admin e preparar `$JAR` conforme o fluxo de 
 
 ```bash
 curl -b "$JAR" http://127.0.0.1:8000/products/1/estoque
+curl -b "$JAR" http://127.0.0.1:8000/stock
 ```
 
 ## Deploy no Render
@@ -539,7 +562,9 @@ No painel do Render, crie dois **Web Services**, selecionando este repositório.
 | Build Command | `pip install -r requirements.txt` | `pip install -r estoque_api/requirements.txt` |
 | Start Command | `uvicorn app.main:app --host 0.0.0.0 --port $PORT --workers 1` | `uvicorn estoque_api.main:app --host 0.0.0.0 --port $PORT --workers 1` |
 
-Publique primeiro o estoque e confira seu `/health`; depois configure e publique a cafeteria. O `$PORT` é fornecido pelo Render. O mock usa um worker porque seu estoque fica em memória e cada processo manteria quantidades independentes.
+Publique primeiro o estoque e confira seu `/health`; depois configure e publique a cafeteria. O `$PORT` é fornecido pelo Render. No estoque, configure também `ESTOQUE_DATABASE_URL=sqlite:///./estoque.db`.
+
+A mesma configuração está descrita no arquivo [`render.yaml`](render.yaml) (Blueprint), que cria os dois serviços. Ele gera a `SERVICE_API_KEY` uma vez e a compartilha entre os dois por um grupo de variáveis. Os valores marcados com `sync: false` (segredo JWT, origens, URL do estoque e contas de demonstração) são pedidos pelo painel na criação. `AUTH_JWT_SECRET` precisa ser preenchida à mão porque o `generateValue` do Render gera base64 comum, e a cafeteria exige base64url. Os serviços já publicados foram criados manualmente; o Blueprint serve para recriar o ambiente do zero.
 
 ### Variáveis de produção
 
@@ -602,7 +627,7 @@ Para repetir a conferência da baixa, anote `stock.quantity` como staff, crie um
 
 O SQLite do serviço gratuito fica no sistema de arquivos efêmero do Render: reinícios, novos deploys e suspensão por inatividade apagam as alterações locais. Na subida, o `lifespan` cria as tabelas, aplica as migrações e executa o bootstrap dos usuários e o seed de produtos e pedidos. Com as variáveis de demonstração preenchidas, as contas e os dados iniciais são reconstruídos; pedidos criados durante os testes podem desaparecer.
 
-O estoque é um dicionário em memória e volta às quantidades iniciais quando o mock reinicia, independentemente do banco da cafeteria. Antes da apresentação, abra o `/health` do estoque e espere responder; em seguida, faça o mesmo com a cafeteria. O cliente HTTP atual tem timeout de 5 segundos e pode retornar `503` enquanto o serviço externo ainda estiver iniciando.
+O estoque fica no SQLite próprio (`estoque.db`), que também está no disco efêmero. Em um reinício simples o saldo persiste; num novo deploy ou após a suspensão do plano gratuito, o banco volta às quantidades iniciais do seed, independentemente do banco da cafeteria. Antes da apresentação, abra o `/health` do estoque e espere responder; em seguida, faça o mesmo com a cafeteria. O cliente HTTP atual tem timeout de 5 segundos e pode retornar `503` enquanto o serviço externo ainda estiver iniciando.
 
 Referências: [FastAPI no Render](https://render.com/docs/deploy-fastapi), [variáveis de ambiente](https://render.com/docs/configure-environment-variables), [limitações do plano gratuito](https://render.com/docs/free) e [cookies no Postman](https://learning.postman.com/docs/use/send-requests/response-data/cookies/).
 

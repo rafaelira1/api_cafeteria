@@ -1,0 +1,65 @@
+# Blueprint do Render: os dois web services da Cafeteria Integrada, a partir deste repositório.
+# Valores marcados com `sync: false` são pedidos pelo painel na criação do Blueprint e
+# nunca ficam versionados.
+
+envVarGroups:
+  # Mesma chave de serviço nos dois serviços (cabeçalho X-Service-Key).
+  # O generateValue do Render gera base64 comum, que a validação da chave aceita.
+  - name: cafeteria-chave-de-servico
+    envVars:
+      - key: SERVICE_API_KEY
+        generateValue: true
+
+services:
+  - type: web
+    name: cafeteria-estoque
+    runtime: python
+    plan: free
+    buildCommand: pip install -r estoque_api/requirements.txt
+    startCommand: uvicorn estoque_api.main:app --host 0.0.0.0 --port $PORT --workers 1
+    healthCheckPath: /health
+    envVars:
+      - fromGroup: cafeteria-chave-de-servico
+      # disco efêmero: a cada deploy o banco volta ao seed
+      - key: ESTOQUE_DATABASE_URL
+        value: sqlite:///./estoque.db
+
+  - type: web
+    name: cafeteria-api
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT --workers 1
+    healthCheckPath: /health
+    envVars:
+      - fromGroup: cafeteria-chave-de-servico
+      - key: AUTH_ENVIRONMENT
+        value: production
+      - key: AUTH_ALLOW_INSECURE_HTTP
+        value: "false"
+      - key: DATABASE_URL
+        value: sqlite:///./cafeteria.db
+      # base64url com pelo menos 32 bytes: python -c "import secrets; print(secrets.token_urlsafe(48))"
+      # (não usar generateValue: ele gera base64 comum, que a validação recusa)
+      - key: AUTH_JWT_SECRET
+        sync: false
+      # URL https da própria cafeteria, sem / no final
+      - key: AUTH_ALLOWED_ORIGINS
+        sync: false
+      # URL https do serviço cafeteria-estoque, sem /estoque
+      - key: ESTOQUE_API_URL
+        sync: false
+      - key: DEMO_USERS_ENABLED
+        value: "true"
+      - key: DEMO_ADMIN_EMAIL
+        sync: false
+      - key: DEMO_ADMIN_PASSWORD
+        sync: false
+      - key: DEMO_STAFF_EMAIL
+        sync: false
+      - key: DEMO_STAFF_PASSWORD
+        sync: false
+      - key: DEMO_CUSTOMER_EMAIL
+        sync: false
+      - key: DEMO_CUSTOMER_PASSWORD
+        sync: false

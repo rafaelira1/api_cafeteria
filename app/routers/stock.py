@@ -1,4 +1,5 @@
 from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app import estoque
@@ -9,6 +10,42 @@ from app.schemas import MessageResponse
 
 
 router = APIRouter(prefix="/products", tags=["Estoque"])
+# painel com o saldo de todos os produtos, para a equipe acompanhar o estoque
+painel = APIRouter(prefix="/stock", tags=["Estoque"])
+
+somente_equipe = [Depends(require_roles(UserRole.ADMIN, UserRole.STAFF))]
+
+
+def exigir_integracao() -> None:
+    if estoque.estoque_url() is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="A API de estoque não está configurada.",
+        )
+
+
+@painel.get(
+    "",
+    responses={503: {"model": MessageResponse}},
+    dependencies=somente_equipe,
+    summary="Painel de estoque de todos os produtos",
+)
+def stock_panel(db: Session = Depends(get_db)):
+    exigir_integracao()
+    itens = estoque.listar_estoque()
+    nomes = {product_id: name for product_id, name in db.execute(select(Product.id, Product.name))}
+    return [
+        {
+            "product_id": item["product_id"],
+            # item do Estoque sem produto correspondente no cardápio fica sem nome
+            "name": nomes.get(item["product_id"]),
+            "ingredient": item["ingredient"],
+            "quantity": item["quantity"],
+            "unit": item["unit"],
+            "low_stock": item["low_stock"],
+        }
+        for item in itens
+    ]
 
 
 @router.get(
@@ -17,15 +54,11 @@ router = APIRouter(prefix="/products", tags=["Estoque"])
         404: {"model": MessageResponse},
         503: {"model": MessageResponse},
     },
-    dependencies=[Depends(require_roles(UserRole.ADMIN, UserRole.STAFF))],
+    dependencies=somente_equipe,
     summary="Mostrar o produto com os dados do estoque externo",
 )
 def product_with_stock(product_id: int, db: Session = Depends(get_db)):
-    if estoque.estoque_url() is None:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="A API de estoque não está configurada.",
-        )
+    exigir_integracao()
     product = db.get(Product, product_id)
     if product is None:
         raise HTTPException(

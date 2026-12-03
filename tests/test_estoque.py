@@ -3,16 +3,17 @@ import secrets
 import httpx
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy import create_engine, func, select
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.orm import Session, sessionmaker
 
 from app.auth.config import get_auth_settings
 from app.database import Base, get_db
 from app import estoque as cliente_estoque
 from app.estoque import EstoqueSettings
 from app.main import app
-from app.models import Product
-from estoque_api.main import app as estoque_app, estoque as dados_estoque
+from app.models import Order, Product
+from estoque_api.main import app as estoque_app
 
 
 # Mesma chave nos dois lados: a Cafeteria a envia e o Estoque (mock abaixo) a confere.
@@ -21,8 +22,14 @@ CHAVE_DE_SERVICO = secrets.token_urlsafe(32)
 cabecalhos_enviados: list[dict] = []
 
 
+@pytest.fixture
+def saldo(banco_do_estoque):
+    """saldo(product_id): quantidade atual no banco temporário da Estoque API."""
+    return banco_do_estoque
+
+
 @pytest.fixture(autouse=True)
-def banco_e_estoque(tmp_path, monkeypatch):
+def banco_e_estoque(tmp_path, monkeypatch, banco_do_estoque):
     monkeypatch.setenv("AUTH_JWT_SECRET", secrets.token_urlsafe(48))
     monkeypatch.setenv("AUTH_ENVIRONMENT", "production")
     monkeypatch.setenv("AUTH_ALLOW_INSECURE_HTTP", "false")
@@ -66,10 +73,7 @@ def banco_e_estoque(tmp_path, monkeypatch):
         return fake.request(method, url.replace("https://estoque", ""), **kwargs)
 
     monkeypatch.setattr(httpx, "request", request)
-    antes = {k: v["quantity"] for k, v in dados_estoque.items()}
-    yield
-    for k, v in antes.items():
-        dados_estoque[k]["quantity"] = v
+    yield factory
     app.dependency_overrides.pop(get_db, None)
     test_engine.dispose()
     get_auth_settings.cache_clear()
@@ -106,7 +110,7 @@ def test_produto_inexistente():
     assert client.get("/products/99/estoque").status_code == 404
 
 
-def test_pedido_desconta_estoque():
+def test_pedido_desconta_estoque(saldo):
     client = TestClient(app)
     response = client.post(
         "/orders",
@@ -121,10 +125,10 @@ def test_pedido_desconta_estoque():
     )
 
     assert response.status_code == 201
-    assert dados_estoque[1]["quantity"] == 35
+    assert saldo(1) == 35
 
 
-def test_pedido_com_estoque_insuficiente():
+def test_pedido_com_estoque_insuficiente(saldo):
     client = TestClient(app)
     response = client.post(
         "/orders",
@@ -139,7 +143,10 @@ def test_pedido_com_estoque_insuficiente():
     )
 
     assert response.status_code == 409
-    assert dados_estoque[1]["quantity"] == 40
+    assert response.json()["detail"] == "Estoque insuficiente para esse pedido."
+    assert saldo(1) == 40
+    # a baixa atômica decide sozinha: não há mais consulta prévia ao saldo
+    assert len(cabecalhos_enviados) == 1
 
 
 def test_estoque_fora_do_ar(monkeypatch):
@@ -163,7 +170,7 @@ PEDIDO = {
 }
 
 
-def test_chave_de_servico_divergente_vira_502_sem_vazar_a_chave(monkeypatch, caplog):
+def test_chave_de_servico_divergente_vira_502_sem_vazar_a_chave(monkeypatch, caplog, saldo):
     # Cafeteria e Estoque leem o mesmo ambiente neste teste; a divergência é
     # injetada só do lado da Cafeteria, e a app do Estoque (servida pelo mock de
     # httpx) a recusa com 401, como faria em produção.
@@ -182,7 +189,7 @@ def test_chave_de_servico_divergente_vira_502_sem_vazar_a_chave(monkeypatch, cap
     assert consulta.status_code == 502
     assert pedido.status_code == 502
     assert pedido.json()["detail"] == "Erro de configuração na integração com o estoque."
-    assert dados_estoque[1]["quantity"] == 40  # o pedido falhou antes de qualquer baixa
+    assert saldo(1) == 40  # o pedido falhou antes de qualquer baixa
     assert "recusou a chave de serviço" in caplog.text
     assert chave_errada not in caplog.text
     assert CHAVE_DE_SERVICO not in caplog.text
@@ -211,3 +218,118 @@ def test_estoque_com_json_invalido_vira_502(monkeypatch, caplog):
 
     assert response.status_code == 502
     assert "JSON inválido" in caplog.text
+
+
+# --- Consistência: baixa + gravação do pedido + estorno ---------------------------
+
+
+class SessaoQueNaoGrava(Session):
+    """Sessão da Cafeteria cujo commit sempre falha, como um disco cheio ou banco travado."""
+
+    def commit(self):
+        raise OperationalError("INSERT INTO orders ...", {}, Exception("database is locked"))
+
+
+def cafeteria_sem_gravar(banco_e_estoque):
+    """Troca o banco da Cafeteria por um que falha no commit; devolve a fábrica original."""
+    factory = banco_e_estoque
+    falha = sessionmaker(bind=factory.kw["bind"], class_=SessaoQueNaoGrava)
+
+    def override_db():
+        with falha() as db:
+            yield db
+
+    app.dependency_overrides[get_db] = override_db
+    return factory
+
+
+def contar_pedidos(factory) -> int:
+    with factory() as db:
+        return db.scalar(select(func.count()).select_from(Order))
+
+
+def test_pedido_nao_salvo_devolve_o_estoque(banco_e_estoque, saldo, caplog):
+    factory = cafeteria_sem_gravar(banco_e_estoque)
+    client = TestClient(app)
+
+    with caplog.at_level("ERROR"):
+        response = client.post("/orders", json={**PEDIDO, "quantity": 5})
+
+    assert response.status_code == 500
+    assert response.json()["detail"] == (
+        "Não foi possível registrar o pedido; o estoque foi devolvido."
+    )
+    assert saldo(1) == 40  # baixou 5 e o estorno devolveu os 5
+    assert contar_pedidos(factory) == 0
+    # baixa e depois estorno, os dois com a chave de serviço
+    assert cabecalhos_enviados == [{"X-Service-Key": CHAVE_DE_SERVICO}] * 2
+    assert CHAVE_DE_SERVICO not in caplog.text
+
+
+def test_estorno_que_falha_fica_registrado_para_ajuste_manual(
+    banco_e_estoque, saldo, monkeypatch, caplog
+):
+    cafeteria_sem_gravar(banco_e_estoque)
+    request_do_mock = httpx.request
+
+    def estoque_cai_antes_do_estorno(method, url, **kwargs):
+        if url.endswith("/estorno"):
+            raise httpx.ConnectError("caiu entre a baixa e o estorno")
+        return request_do_mock(method, url, **kwargs)
+
+    monkeypatch.setattr(httpx, "request", estoque_cai_antes_do_estorno)
+    client = TestClient(app)
+
+    with caplog.at_level("ERROR"):
+        response = client.post("/orders", json={**PEDIDO, "quantity": 5})
+
+    assert response.status_code == 500
+    assert response.json()["detail"] == "Não foi possível registrar o pedido."
+    # limitação conhecida (seção 13 do documento): o saldo fica baixado e o log avisa
+    assert saldo(1) == 35
+    assert "ESTORNO FALHOU: produto 1, quantidade 5" in caplog.text
+    assert CHAVE_DE_SERVICO not in caplog.text
+
+
+# --- Painel GET /stock --------------------------------------------------------------
+
+
+def test_painel_de_estoque_lista_todos_os_produtos():
+    client = TestClient(app)
+    response = client.get("/stock")
+
+    assert response.status_code == 200
+    assert response.json() == [
+        {"product_id": 1, "name": "Café Expresso", "ingredient": "Grãos de café",
+         "quantity": 40, "unit": "doses", "low_stock": False},
+        {"product_id": 2, "name": "Pão de Queijo", "ingredient": "Massa de pão de queijo",
+         "quantity": 25, "unit": "unidades", "low_stock": False},
+        {"product_id": 3, "name": "Fatia de Bolo", "ingredient": "Massa de bolo de chocolate",
+         "quantity": 0, "unit": "fatias", "low_stock": True},
+    ]
+
+
+def test_painel_de_estoque_mostra_o_saldo_depois_do_pedido():
+    client = TestClient(app)
+    client.post("/orders", json={**PEDIDO, "quantity": 5})
+
+    painel = client.get("/stock").json()
+
+    assert painel[0]["quantity"] == 35
+
+
+def test_painel_de_estoque_sem_integracao_retorna_503(monkeypatch):
+    monkeypatch.setattr(cliente_estoque, "get_estoque_settings", lambda: None)
+    client = TestClient(app)
+
+    assert client.get("/stock").status_code == 503
+
+
+def test_painel_de_estoque_com_estoque_fora_do_ar_retorna_503(monkeypatch):
+    def falha(*args, **kwargs):
+        raise httpx.ConnectError("caiu")
+
+    monkeypatch.setattr(httpx, "request", falha)
+    client = TestClient(app)
+
+    assert client.get("/stock").status_code == 503
