@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cafeteria – página de teste</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 52rem; margin: 1.5rem auto; padding: 0 1rem; color: #222; }
+  h1 { font-size: 1.4rem; }
+  section { border-top: 1px solid #ccc; padding: .8rem 0; }
+  h2 { font-size: 1.05rem; margin: 0 0 .4rem; }
+  .linha { display: flex; flex-wrap: wrap; gap: .4rem .9rem; align-items: center; }
+  label { white-space: nowrap; }
+  input, select, button { font: inherit; padding: .25rem .4rem; }
+  input[type=number] { width: 5rem; }
+  pre { background: #eee; padding: .6rem; margin: .4rem 0 0; overflow: auto; white-space: pre-wrap; min-height: 2.2rem; }
+  #usuario { font-weight: 600; }
+</style>
+</head>
+<body>
+<h1>Cafeteria – página de teste</h1>
+<p>Usuário: <span id="usuario">verificando…</span></p>
+
+<section>
+  <h2>Login</h2>
+  <form id="form-login" class="linha">
+    <label>email <input id="email" type="email" autocomplete="username" required></label>
+    <label>senha <input id="senha" type="password" autocomplete="current-password" required></label>
+    <button type="submit">Entrar</button>
+    <button type="button" id="sair">Sair</button>
+    <button type="button" id="quem">Quem sou eu</button>
+  </form>
+</section>
+
+<section>
+  <h2>Cardápio</h2>
+  <button type="button" id="carregar">Carregar</button>
+  <pre id="cardapio"></pre>
+</section>
+
+<section>
+  <h2>Novo pedido</h2>
+  <div class="linha">
+    <label>produto <input id="produto" type="number" min="1" value="1"></label>
+    <label>qtd <input id="qtd" type="number" min="1" value="2"></label>
+    <label>cliente <input id="cliente" value="Cliente teste"></label>
+    <label>pagamento
+      <select id="pagamento"><option>Pix</option><option>Cartão</option><option>Dinheiro</option></select>
+    </label>
+    <label>mesa <input id="mesa" type="number" min="1" value="1"></label>
+  </div>
+  <div class="linha">
+    <label><input id="entrega" type="checkbox"> delivery</label>
+    <label>CEP <input id="cep" value="60811905" disabled></label>
+    <label>nº <input id="numero" value="1321" size="6" disabled></label>
+    <button type="button" id="consultar-cep">Consultar CEP</button>
+    <button type="button" id="pedir">Fazer pedido</button>
+  </div>
+</section>
+
+<section>
+  <h2>Resposta</h2>
+  <pre id="saida">Nenhuma chamada ainda.</pre>
+</section>
+
+<section>
+  <h2>Estoque (staff e admin)</h2>
+  <button type="button" id="ver-estoque">Ver estoque</button>
+</section>
+
+<script>
+// Tudo que vem da API é mostrado com textContent, nunca como HTML.
+const $ = (id) => document.getElementById(id);
+
+async function lerCorpo(resposta) {
+  const texto = await resposta.text();
+  if (!texto) return "";
+  try { return JSON.parse(texto); } catch { return texto; }
+}
+
+function mostrar(resposta, corpo) {
+  const texto = typeof corpo === "string" ? corpo : JSON.stringify(corpo, null, 2);
+  $("saida").textContent = resposta.status + " " + texto;
+}
+
+// Escritas exigem CSRF: busca um token novo antes de cada POST. O cookie e o
+// cabeçalho X-CSRF-Token precisam bater; o navegador já envia o cookie e o Origin.
+async function tokenCsrf() {
+  const resposta = await fetch("/auth/csrf");
+  return (await resposta.json()).csrf_token;
+}
+
+async function chamar(metodo, caminho, corpo) {
+  try {
+    const opcoes = { method: metodo, headers: {} };
+    if (metodo !== "GET") opcoes.headers["X-CSRF-Token"] = await tokenCsrf();
+    if (corpo !== undefined) {
+      opcoes.headers["Content-Type"] = "application/json";
+      opcoes.body = JSON.stringify(corpo);
+    }
+    const resposta = await fetch(caminho, opcoes);
+    const dados = await lerCorpo(resposta);
+    mostrar(resposta, dados);
+    return { resposta, dados };
+  } catch (erro) {
+    $("saida").textContent = "Falha de rede: " + erro.message;
+    return null;
+  }
+}
+
+async function atualizarUsuario() {
+  try {
+    const resposta = await fetch("/auth/me");
+    if (resposta.ok) {
+      const usuario = await resposta.json();
+      $("usuario").textContent = usuario.name + " (" + usuario.role + ")";
+    } else {
+      $("usuario").textContent = "sem login";
+    }
+  } catch {
+    $("usuario").textContent = "API indisponível";
+  }
+}
+
+$("form-login").addEventListener("submit", async (evento) => {
+  evento.preventDefault();
+  const r = await chamar("POST", "/auth/login", {
+    email: $("email").value, password: $("senha").value,
+  });
+  if (r && r.resposta.ok) $("senha").value = "";
+  await atualizarUsuario();
+});
+
+$("sair").addEventListener("click", async () => {
+  await chamar("POST", "/auth/logout");
+  await atualizarUsuario();
+});
+
+$("quem").addEventListener("click", () => chamar("GET", "/auth/me"));
+
+$("carregar").addEventListener("click", async () => {
+  const r = await chamar("GET", "/products");
+  if (r && r.resposta.ok) {
+    $("cardapio").textContent = r.dados.map((p) =>
+      p.id + " " + p.name + " R$ " + p.price.toFixed(2).replace(".", ",") +
+      (p.is_available ? "" : " (indisponível)")
+    ).join("\n");
+  }
+});
+
+// Com delivery o pedido vai sem mesa; a mesa só vale para consumo no local.
+$("entrega").addEventListener("change", () => {
+  const entrega = $("entrega").checked;
+  $("cep").disabled = !entrega;
+  $("numero").disabled = !entrega;
+  $("mesa").disabled = entrega;
+});
+
+$("consultar-cep").addEventListener("click", () =>
+  chamar("GET", "/delivery/cep/" + encodeURIComponent($("cep").value.trim()))
+);
+
+$("pedir").addEventListener("click", async () => {
+  const produto = parseInt($("produto").value, 10);
+  const quantidade = parseInt($("qtd").value, 10);
+  if (!(produto > 0) || !(quantidade > 0)) {
+    $("saida").textContent = "Informe produto e quantidade maiores que zero.";
+    return;
+  }
+  const entrega = $("entrega").checked;
+  const pedido = {
+    customer_name: $("cliente").value.trim(),
+    payment_method: $("pagamento").value,
+    quantity: quantidade,
+    product_id: produto,
+    is_takeaway: entrega,
+  };
+  if (entrega) {
+    pedido.delivery = { cep: $("cep").value.trim(), number: $("numero").value.trim() };
+  } else {
+    pedido.table_number = parseInt($("mesa").value, 10);
+  }
+  await chamar("POST", "/orders", pedido);
+});
+
+$("ver-estoque").addEventListener("click", () => chamar("GET", "/stock"));
+
+atualizarUsuario();
+</script>
+</body>
+</html>
