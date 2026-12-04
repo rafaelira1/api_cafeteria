@@ -8,6 +8,7 @@ from app.database import (
     Base,
     SessionLocal,
     engine,
+    migrate_order_delivery,
     migrate_order_user_id,
     migrate_product_description,
 )
@@ -24,6 +25,7 @@ async def lifespan(app: FastAPI):
     Base.metadata.create_all(bind=engine)
     migrate_product_description()
     migrate_order_user_id()
+    migrate_order_delivery()
     with SessionLocal() as db:
         populate_demo_users(db)
         populate_database(db)

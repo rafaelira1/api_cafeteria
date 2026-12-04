@@ -333,3 +333,206 @@ def test_painel_de_estoque_com_estoque_fora_do_ar_retorna_503(monkeypatch):
     client = TestClient(app)
 
     assert client.get("/stock").status_code == 503
+
+
+# --- Pedido com delivery: BrasilAPI + Estoque ---------------------------------------
+
+from app import cep as cep_service  # noqa: E402
+from app import database  # noqa: E402
+
+UNIFOR = {
+    "cep": "60811905", "state": "CE", "city": "Fortaleza",
+    "neighborhood": "Edson Queiroz", "street": "Avenida Washington Soares 1321",
+}
+MEIRELES = {
+    "cep": "60160230", "state": "CE", "city": "Fortaleza",
+    "neighborhood": "Meireles", "street": "Avenida Dom Luís",
+}
+SAO_PAULO = {
+    "cep": "01310100", "state": "SP", "city": "São Paulo",
+    "neighborhood": "Bela Vista", "street": "Avenida Paulista",
+}
+PEDIDO_DELIVERY = {
+    "customer_name": "Ana",
+    "payment_method": "Pix",
+    "quantity": 2,
+    "is_takeaway": True,
+    "product_id": 1,
+    "delivery": {"cep": "60811-905", "number": "1321"},
+}
+
+
+@pytest.fixture
+def brasilapi(monkeypatch):
+    """BrasilAPI simulada: devolve o que o teste pedir e registra as chamadas."""
+    estado = {"resposta": httpx.Response(200, json=UNIFOR), "erro": None, "chamadas": []}
+
+    def get(url, timeout):
+        estado["chamadas"].append(url)
+        if estado["erro"]:
+            raise estado["erro"]
+        return estado["resposta"]
+
+    monkeypatch.setattr(cep_service.httpx, "get", get)
+    cep_service.limpar_cache()
+    yield estado
+    cep_service.limpar_cache()
+
+
+def test_pedido_delivery_soma_a_taxa_e_guarda_o_endereco(brasilapi, saldo, banco_e_estoque):
+    client = TestClient(app)
+
+    response = client.post("/orders", json=PEDIDO_DELIVERY)
+
+    assert response.status_code == 201
+    body = response.json()
+    assert body["delivery_fee"] == 5.0
+    assert body["total_amount"] == 15.0  # 2 x R$ 5,00 + taxa de R$ 5,00
+    assert body["table_number"] is None
+    assert body["is_takeaway"] is True
+    assert body["delivery_address"] == (
+        "Avenida Washington Soares 1321, 1321, Edson Queiroz, Fortaleza-CE"
+    )
+    assert saldo(1) == 38
+    with banco_e_estoque() as db:
+        pedido = db.get(Order, body["id"])
+        assert (pedido.delivery_cep, pedido.delivery_number) == ("60811905", "1321")
+        assert pedido.table_number == 0
+
+
+def test_pedido_delivery_em_bairro_distante_paga_9(brasilapi):
+    brasilapi["resposta"] = httpx.Response(200, json=MEIRELES)
+    client = TestClient(app)
+
+    body = client.post("/orders", json=PEDIDO_DELIVERY).json()
+
+    assert body["delivery_fee"] == 9.0
+    assert body["total_amount"] == 19.0
+
+
+def test_delivery_forca_pedido_para_viagem(brasilapi):
+    client = TestClient(app)
+
+    body = client.post("/orders", json={**PEDIDO_DELIVERY, "is_takeaway": False}).json()
+
+    assert body["is_takeaway"] is True
+
+
+@pytest.mark.parametrize("cep_invalido", ["123", "abcdefgh", "60811905/../x"])
+def test_cep_invalido_nao_chama_brasilapi_nem_estoque(brasilapi, saldo, cep_invalido):
+    client = TestClient(app)
+    pedido = {**PEDIDO_DELIVERY, "delivery": {"cep": cep_invalido, "number": "1"}}
+
+    response = client.post("/orders", json=pedido)
+
+    assert response.status_code == 422
+    assert brasilapi["chamadas"] == []
+    assert cabecalhos_enviados == []
+    assert saldo(1) == 40
+
+
+def test_cep_fora_da_area_nao_mexe_no_estoque(brasilapi, saldo):
+    brasilapi["resposta"] = httpx.Response(200, json=SAO_PAULO)
+    client = TestClient(app)
+
+    response = client.post("/orders", json=PEDIDO_DELIVERY)
+
+    assert response.status_code == 422
+    assert "Fora da área de entrega" in response.json()["detail"]
+    assert cabecalhos_enviados == []
+    assert saldo(1) == 40
+
+
+def test_cep_inexistente_nao_mexe_no_estoque(brasilapi, saldo):
+    brasilapi["resposta"] = httpx.Response(404, json={"message": "nao achei"})
+    client = TestClient(app)
+
+    response = client.post("/orders", json=PEDIDO_DELIVERY)
+
+    assert response.status_code == 422
+    assert response.json()["detail"] == "CEP não encontrado."
+    assert saldo(1) == 40
+
+
+def test_brasilapi_fora_do_ar_vira_503_sem_mexer_no_estoque(brasilapi, saldo):
+    brasilapi["erro"] = httpx.ConnectTimeout("lenta")
+    client = TestClient(app)
+
+    response = client.post("/orders", json=PEDIDO_DELIVERY)
+
+    assert response.status_code == 503
+    assert cabecalhos_enviados == []
+    assert saldo(1) == 40
+
+
+def test_pedido_de_mesa_nao_consulta_cep(brasilapi, saldo):
+    brasilapi["erro"] = httpx.ConnectTimeout("lenta")  # se chamasse, daria 503
+    client = TestClient(app)
+
+    response = client.post("/orders", json={**PEDIDO, "table_number": 4})
+
+    assert response.status_code == 201
+    body = response.json()
+    assert body["table_number"] == 4
+    assert body["delivery_fee"] is None and body["delivery_address"] is None
+    assert body["total_amount"] == 5.0
+    assert brasilapi["chamadas"] == []
+
+
+def test_pedido_sem_mesa_e_sem_delivery_e_recusado(brasilapi, saldo):
+    client = TestClient(app)
+    pedido = {k: v for k, v in PEDIDO.items() if k != "table_number"}
+
+    response = client.post("/orders", json=pedido)
+
+    assert response.status_code == 422
+    assert saldo(1) == 40
+
+
+def test_delivery_sem_estoque_suficiente_vira_409(brasilapi, saldo):
+    client = TestClient(app)
+
+    response = client.post("/orders", json={**PEDIDO_DELIVERY, "quantity": 100})
+
+    assert response.status_code == 409
+    assert saldo(1) == 40
+
+
+def test_delivery_cujo_pedido_nao_salva_devolve_o_estoque(brasilapi, saldo, monkeypatch):
+    def falha(db, order):
+        raise OperationalError("INSERT INTO orders ...", {}, Exception("database is locked"))
+
+    monkeypatch.setattr("app.routers.orders.salvar_pedido", falha)
+    client = TestClient(app, raise_server_exceptions=False)
+
+    response = client.post("/orders", json=PEDIDO_DELIVERY)
+
+    assert response.status_code == 500
+    assert saldo(1) == 40  # baixou 2 e o estorno devolveu
+
+
+def test_listar_e_editar_mantem_a_taxa_no_total(brasilapi):
+    client = TestClient(app)
+    pedido_id = client.post("/orders", json=PEDIDO_DELIVERY).json()["id"]
+
+    lido = client.get(f"/orders/{pedido_id}").json()
+    assert lido["delivery_fee"] == 5.0 and lido["table_number"] is None
+
+    editado = client.patch(f"/orders/{pedido_id}", json={"quantity": 3}).json()
+    assert editado["total_amount"] == 20.0  # 3 x R$ 5,00 + taxa de R$ 5,00
+
+
+def test_migracao_acrescenta_colunas_de_entrega_em_banco_antigo(tmp_path, monkeypatch):
+    from sqlalchemy import inspect, text
+
+    antigo = create_engine(f"sqlite:///{tmp_path / 'antigo.db'}")
+    with antigo.begin() as conexao:
+        conexao.execute(text("CREATE TABLE orders (id INTEGER PRIMARY KEY, table_number INTEGER)"))
+    monkeypatch.setattr(database, "engine", antigo)
+
+    database.migrate_order_delivery()
+    database.migrate_order_delivery()  # rodar de novo não pode falhar
+
+    nomes = {c["name"] for c in inspect(antigo).get_columns("orders")}
+    assert {"delivery_cep", "delivery_number", "delivery_address", "delivery_fee"} <= nomes
+    antigo.dispose()

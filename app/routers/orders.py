@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app import cep as cep_service
 from app import estoque
 from app.auth.dependencies import get_current_user, require_csrf, require_roles
 from app.database import get_db
@@ -11,6 +12,7 @@ from app.models import Order, Product, User, UserRole
 from app.schemas import (
     MessageResponse,
     OrderCreate,
+    OrderReplace,
     OrderResponse,
     OrderStatus,
     OrderUpdate,
@@ -54,8 +56,14 @@ def find_product(product_id: int, db: Session) -> Product:
     return product
 
 
-def calculate_total(product: Product, quantity: int) -> float:
-    return round(product.price * quantity, 2)
+def calculate_total(product: Product, quantity: int, delivery_fee: float | None = None) -> float:
+    return round(product.price * quantity + (delivery_fee or 0), 2)
+
+
+def montar_endereco(endereco: cep_service.EnderecoEntrega, numero: str) -> str:
+    """Texto único do endereço; partes vazias (CEP sem rua, por exemplo) ficam de fora."""
+    partes = [endereco.rua, numero, endereco.bairro, f"{endereco.cidade}-{endereco.uf}"]
+    return ", ".join(parte for parte in partes if parte)
 
 
 def ensure_available(product: Product) -> None:
@@ -159,9 +167,27 @@ def create_order(
     # Estoque: assim a única falha que exige compensação é a gravação do pedido.
     product = find_product(data.product_id, db)
     ensure_available(product)
+    campos = data.model_dump(exclude={"delivery", "table_number", "is_takeaway"})
+    entrega = {}
+    taxa = None
+    if data.delivery is None:
+        campos.update(table_number=data.table_number, is_takeaway=data.is_takeaway)
+    else:
+        # O CEP é consultado antes da baixa: CEP inválido, fora da área ou BrasilAPI
+        # fora do ar recusam o pedido sem tocar no Estoque. Delivery é sempre para viagem.
+        endereco = cep_service.buscar_endereco(data.delivery.cep)
+        taxa = endereco.taxa
+        campos.update(table_number=0, is_takeaway=True)
+        entrega = {
+            "delivery_cep": endereco.cep,
+            "delivery_number": data.delivery.number,
+            "delivery_address": montar_endereco(endereco, data.delivery.number),
+            "delivery_fee": taxa,
+        }
     order = Order(
-        **data.model_dump(),
-        total_amount=calculate_total(product, data.quantity),
+        **campos,
+        **entrega,
+        total_amount=calculate_total(product, data.quantity, taxa),
         user_id=user.id,
     )
     if not estoque.estoque_url():
@@ -178,13 +204,13 @@ def create_order(
     dependencies=somente_admin,
     summary="Substituir pedido",
 )
-def replace_order(order_id: int, data: OrderCreate, db: Session = Depends(get_db)):
+def replace_order(order_id: int, data: OrderReplace, db: Session = Depends(get_db)):
     order = find_order(order_id, db)
     product = find_product(data.product_id, db)
     ensure_available(product)
     for field, value in data.model_dump().items():
         setattr(order, field, value)
-    order.total_amount = calculate_total(product, data.quantity)
+    order.total_amount = calculate_total(product, data.quantity, order.delivery_fee)
     db.commit()
     db.refresh(order)
     return order
@@ -206,7 +232,7 @@ def update_order(order_id: int, data: OrderUpdate, db: Session = Depends(get_db)
         product = find_product(product_id, db)
         if "product_id" in changes:
             ensure_available(product)
-        changes["total_amount"] = calculate_total(product, quantity)
+        changes["total_amount"] = calculate_total(product, quantity, order.delivery_fee)
     for field, value in changes.items():
         setattr(order, field, value)
     db.commit()

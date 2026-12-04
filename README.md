@@ -1,8 +1,52 @@
-# Cafeteria API
+# Cafeteria Integrada
 
-API REST desenvolvida em Python para gerenciar produtos do cardápio e pedidos de uma cafeteria. O projeto possui dois recursos com pelo menos sete campos cada, CRUD completo, três registros iniciais por recurso, persistência local e respostas com status HTTP coerentes.
+Solução integrada para uma cafeteria (Projeto Final AV3 de Técnicas de Integração de Sistemas, Unifor). Reúne **dois sistemas próprios**, a Cafeteria API e a Estoque API, e **um sistema externo**, a BrasilAPI (CEP). O cliente faz login, escolhe um produto e pede delivery informando só o CEP: a BrasilAPI completa o endereço e define se entregamos e quanto custa, e o Estoque confirma o saldo e dá baixa. Se algo falhar no meio do caminho, o estoque é devolvido.
 
-Versão publicada: [Cafeteria API](https://cafeteria-api-k9jm.onrender.com), [Swagger](https://cafeteria-api-k9jm.onrender.com/docs) e [Estoque API](https://cafeteria-estoque.onrender.com). A documentação de apresentação e os diagramas estão em [Apresentação](Apresentacao/READMEAp.md).
+Versão publicada: [Cafeteria API](https://cafeteria-api-k9jm.onrender.com), [página de teste](https://cafeteria-api-k9jm.onrender.com/teste), [Swagger](https://cafeteria-api-k9jm.onrender.com/docs) e [Estoque API](https://cafeteria-estoque.onrender.com). Relatório técnico em [docs/relatorio.md](docs/relatorio.md); a documentação da etapa de autenticação (AV2) está em [Apresentação](Apresentacao/READMEAp.md).
+
+## Arquitetura
+
+```mermaid
+flowchart LR
+    nav["Navegador<br/>/teste e /docs"]
+    subgraph render["Render: 2 web services, HTTPS automático"]
+        caf["Cafeteria API<br/>FastAPI · SQLite cafeteria.db<br/>login, produtos, pedidos, delivery"]
+        est["Estoque API<br/>FastAPI · SQLite estoque.db<br/>saldo, baixa atômica, estorno"]
+    end
+    br["BrasilAPI · CEP v1<br/>sistema externo, público"]
+    nav -->|"HTTPS · cookie JWT + CSRF"| caf
+    caf -->|"REST/JSON · X-Service-Key · timeout 5 s"| est
+    caf -->|"GET /api/cep/v1/{cep} · timeout 5 s · cache 24 h"| br
+```
+
+| Sistema | Tipo | Responsabilidade |
+| --- | --- | --- |
+| Cafeteria API (`app/`) | Próprio | Porta de entrada do usuário: login, perfis, CSRF, produtos, pedidos e regras de delivery. **Orquestra** as chamadas aos outros dois. |
+| Estoque API (`estoque_api/`) | Próprio | Dono do saldo dos ingredientes, com banco próprio. Baixa atômica (nunca fica negativo) e estorno. Só aceita chamadas com `X-Service-Key`; não fala com o usuário. |
+| BrasilAPI CEP | Externo | CEP → rua, bairro, cidade e UF. Usada só no pedido delivery; se cair, só o delivery para. |
+
+Padrão de comunicação: **REST síncrono, JSON sobre HTTPS**, porque o cliente precisa da resposta na hora (tem estoque? quanto custa a entrega?). Todo timeout é de 5 s, e os erros das integrações viram códigos HTTP previsíveis (tabela em [Delivery com CEP](#delivery-com-cep-brasilapi)).
+
+### Fluxo do pedido delivery
+
+```mermaid
+sequenceDiagram
+    actor C as Cliente
+    participant A as Cafeteria API
+    participant B as BrasilAPI
+    participant E as Estoque API
+    C->>A: POST /orders (cookie JWT + X-CSRF-Token, delivery: cep e número)
+    A->>A: valida login, perfil, CSRF (401/403) e produto (404/409)
+    A->>B: GET /api/cep/v1/{cep}
+    B-->>A: rua, bairro, cidade, UF
+    A->>A: Fortaleza-CE? taxa pelo bairro (422 se não)
+    A->>E: POST /estoque/{id}/baixa + X-Service-Key
+    E-->>A: 200 saldo novo, ou 409 sem saldo
+    A->>A: grava o pedido (endereço e taxa); se falhar, POST /estorno
+    A-->>C: 201 Created (pedido, endereço, taxa e total)
+```
+
+A ordem é proposital: tudo que pode recusar o pedido sem efeito colateral (login, CSRF, produto, CEP) vem **antes** da baixa no estoque. Assim, a única falha que exige compensação é a gravação do pedido.
 
 ## Tecnologias
 
@@ -11,6 +55,10 @@ Versão publicada: [Cafeteria API](https://cafeteria-api-k9jm.onrender.com), [Sw
 - SQLAlchemy
 - SQLite
 - Uvicorn
+- httpx (chamadas ao Estoque e à BrasilAPI)
+- PyJWT e Argon2 (autenticação)
+- BrasilAPI (CEP) como sistema externo
+- Render (deploy) e pytest (testes)
 
 A autenticação utiliza JWT em cookie HttpOnly. O cardápio (`GET /products`) é público e o resto exige login, com permissões por perfil (veja a seção Permissões).
 
@@ -24,44 +72,34 @@ O banco recebe automaticamente três produtos e três pedidos quando está vazio
 
 ```text
 cafeteria-api/
-├── app/
-│   ├── auth/
-│   │   ├── __init__.py
-│   │   ├── config.py
-│   │   ├── dependencies.py
-│   │   ├── rate_limit.py
-│   │   ├── schemas.py
-│   │   └── security.py
+├── app/                          # Cafeteria API
+│   ├── auth/                     # JWT, CSRF, Argon2, rate limit, perfis
 │   ├── routers/
-│   │   ├── auth.py
-│   │   ├── orders.py
-│   │   ├── products.py
-│   │   └── stock.py
+│   │   ├── auth.py               # /auth/*
+│   │   ├── delivery.py           # GET /delivery/cep/{cep}
+│   │   ├── orders.py             # /orders (com delivery, baixa e estorno)
+│   │   ├── products.py           # /products
+│   │   ├── stock.py              # /stock e /products/{id}/estoque
+│   │   └── teste.py              # GET /teste (página HTML)
+│   ├── static/teste.html         # página de teste da demonstração
+│   ├── cep.py                    # cliente da BrasilAPI, cache, área e taxa
+│   ├── estoque.py                # cliente do Estoque (X-Service-Key, erros)
 │   ├── bootstrap_demo_users.py
 │   ├── create_demo_users.py
-│   ├── database.py
+│   ├── database.py               # engine e migrações leves
 │   ├── main.py
 │   ├── models.py
 │   ├── schemas.py
 │   └── seed.py
-├── estoque_api/
-│   ├── database.py
-│   ├── main.py
+├── estoque_api/                  # Estoque API
+│   ├── database.py               # SQLite do estoque e seed
+│   ├── main.py                   # saldo, baixa atômica, estorno
 │   ├── requirements.txt
-│   └── seguranca.py
-├── tests/
-│   ├── conftest.py
-│   ├── test_api.py
-│   ├── test_auth.py
-│   ├── test_auth_setup.py
-│   ├── test_estoque.py
-│   ├── test_estoque_seguranca.py
-│   └── test_permissions.py
+│   └── seguranca.py              # validação do X-Service-Key
+├── docs/relatorio.md             # relatório técnico
+├── tests/                        # pytest
 ├── .env.example
-├── .gitignore
-├── .python-version
-├── README.md
-├── render.yaml
+├── render.yaml                   # Blueprint do Render (2 web services)
 ├── requirements.txt
 ├── requirements-dev.txt
 ├── run.bat
@@ -125,13 +163,15 @@ O Swagger permite testar os CRUDs diretamente pelo navegador. Para o fluxo com c
 | --- | --- | --- |
 | `id` | Integer | Identificador gerado automaticamente |
 | `customer_name` | String | Nome do cliente |
-| `table_number` | Integer | Número da mesa, maior que zero |
+| `table_number` | Integer ou null | Número da mesa, maior que zero. Obrigatório, exceto em pedido de delivery (volta `null`) |
 | `payment_method` | String | Forma de pagamento |
-| `total_amount` | Float | Valor calculado automaticamente pelo preço do produto vezes a quantidade |
+| `total_amount` | Float | Calculado automaticamente: preço do produto vezes a quantidade, mais a taxa de entrega quando há delivery |
 | `quantity` | Integer | Quantidade do produto, maior que zero |
 | `status` | String | Estado do pedido: `pending`, `preparing`, `ready`, `delivered` ou `cancelled` |
 | `is_takeaway` | Boolean | Indica se o pedido é para viagem |
 | `product_id` | Integer | Identificador de um produto existente |
+| `delivery_fee` | Float ou null | Taxa de entrega (R$ 5,00 ou R$ 9,00); `null` sem delivery |
+| `delivery_address` | String ou null | Endereço de entrega montado a partir do CEP; `null` sem delivery |
 
 Um produto pode estar relacionado a vários pedidos. Um pedido referencia exatamente um produto por meio de `product_id`.
 
@@ -149,7 +189,9 @@ Um produto pode estar relacionado a vários pedidos. Um pedido referencia exatam
 | `DELETE` | `/products/{id}` | Apagar um produto | `204 No Content` |
 | `GET` | `/orders` | Listar os pedidos permitidos ao perfil | `200 OK` |
 | `GET` | `/orders/{id}` | Mostrar um pedido | `200 OK` |
-| `POST` | `/orders` | Criar um pedido | `201 Created` |
+| `POST` | `/orders` | Criar um pedido, de mesa ou com bloco `delivery` | `201 Created` |
+| `GET` | `/delivery/cep/{cep}` | Consultar CEP: endereço e taxa de entrega, como usuário logado | `200 OK` |
+| `GET` | `/teste` | Página HTML de teste da demonstração, pública | `200 OK` |
 | `PUT` | `/orders/{id}` | Substituir todos os dados de um pedido | `200 OK` |
 | `PATCH` | `/orders/{id}` | Editar campos específicos de um pedido | `200 OK` |
 | `DELETE` | `/orders/{id}` | Apagar um pedido | `204 No Content` |
@@ -162,8 +204,8 @@ Possíveis respostas de erro:
 - `404 Not Found`: produto ou pedido inexistente.
 - `409 Conflict`: tentativa de apagar um produto que possui pedidos vinculados, ou pedido com estoque insuficiente.
 - `500 Internal Server Error`: pedido não gravado depois da baixa no estoque; a quantidade é devolvida por estorno (ver [Consistência entre cafeteria e estoque](#consistência-entre-cafeteria-e-estoque)).
-- `502 Bad Gateway` / `503 Service Unavailable`: falha de configuração ou indisponibilidade da API de estoque.
-- `422 Unprocessable Entity`: corpo JSON ausente, incompleto ou com valores inválidos.
+- `502 Bad Gateway` / `503 Service Unavailable`: falha de configuração ou indisponibilidade da API de estoque; `503` também quando a BrasilAPI está fora do ar (só o delivery é afetado).
+- `422 Unprocessable Entity`: corpo JSON ausente, incompleto ou com valores inválidos; também CEP inválido, inexistente ou fora da área de entrega.
 
 ## Permissões
 
@@ -333,7 +375,7 @@ python -m pip install -r requirements-dev.txt
 python -m pytest -v
 ```
 
-Os testes utilizam um banco SQLite separado, validam os dois CRUDs, os três registros iniciais, os principais erros e as regras de validação.
+A suíte tem **253 testes**. Eles usam bancos SQLite temporários, validam os dois CRUDs, os registros iniciais, os erros e as regras de validação, e simulam o Estoque e a BrasilAPI (nenhum teste usa a rede): chave de serviço, baixa e estorno, regras de CEP, taxa, cache e pedido com delivery.
 
 Os testes de autenticação configuram chaves temporárias e bancos isolados, sem exigir segredos reais no `.env`.
 
@@ -544,6 +586,58 @@ curl -b "$JAR" http://127.0.0.1:8000/products/1/estoque
 curl -b "$JAR" http://127.0.0.1:8000/stock
 ```
 
+## Delivery com CEP (BrasilAPI)
+
+A Cafeteria consulta a [BrasilAPI](https://brasilapi.com.br) (`GET https://brasilapi.com.br/api/cep/v1/{cep}`, pública e sem autenticação) para transformar o CEP em endereço. O código fica em `app/cep.py`, e a função `buscar_endereco(cep)` é usada tanto pela rota de consulta quanto pelo pedido.
+
+Regras:
+
+- O CEP é validado **antes** de chamar a BrasilAPI: 8 dígitos, com ou sem hífen. Nada além disso chega à URL externa.
+- Entrega só em **Fortaleza-CE**.
+- Taxa de **R$ 5,00** para Edson Queiroz, Cambeba, Água Fria, Sapiranga e Cidade dos Funcionários (a comparação ignora acento e maiúsculas), e **R$ 9,00** nos demais bairros.
+- Cache em memória por 24 h (até 1000 CEPs); respostas de erro não entram no cache.
+- Timeout de 5 s. Se a resposta da BrasilAPI não trouxer cidade e UF, é tratada como indisponibilidade.
+
+| Situação | Resposta da Cafeteria |
+| --- | --- |
+| CEP com formato inválido | `422`, sem chamar a BrasilAPI |
+| CEP inexistente (BrasilAPI `404`) | `422` "CEP não encontrado." |
+| CEP fora de Fortaleza-CE | `422` "Fora da área de entrega" |
+| BrasilAPI fora do ar, lenta ou com resposta inválida | `503` (mesa e viagem seguem funcionando) |
+| Estoque sem saldo | `409` "Estoque insuficiente" |
+| Estoque fora do ar | `503` |
+| Estoque recusou a chave de serviço | `502`, sem expor a chave |
+
+### Consultar o CEP
+
+```bash
+curl -b "$JAR" https://cafeteria-api-k9jm.onrender.com/delivery/cep/60160230
+# {"cep":"60160230","rua":"Avenida Dom Luís - lado ímpar","bairro":"Meireles","cidade":"Fortaleza","uf":"CE","taxa":9.0}
+```
+
+### Pedido com delivery
+
+`POST /orders` aceita um bloco `delivery`. Com ele, `table_number` pode ser omitido, e o pedido é sempre para viagem (`is_takeaway` vira `true`):
+
+```json
+{
+  "customer_name": "Ana Souza",
+  "payment_method": "Pix",
+  "quantity": 2,
+  "is_takeaway": true,
+  "product_id": 1,
+  "delivery": { "cep": "60160-230", "number": "500" }
+}
+```
+
+Resposta `201`: os campos do pedido mais `delivery_fee` e `delivery_address`. O total é `preço × quantidade + taxa` (café a R$ 5,00, 2 unidades e taxa de R$ 9,00 dão R$ 19,00). Sem o bloco `delivery`, o pedido continua como antes (`table_number` obrigatório). O banco existente ganha as colunas de entrega automaticamente na subida (migração em `app/database.py`).
+
+> Observação: a BrasilAPI consulta outros serviços de CEP e, em alguns momentos, devolve `404` para CEPs que existem. Nesse caso o pedido é recusado com `422`; tente de novo ou use outro CEP.
+
+## Página de teste
+
+`GET /teste` serve uma página HTML simples (`app/static/teste.html`) para a demonstração: login e logout, cardápio, consulta de CEP, pedido com ou sem delivery e painel de estoque. A página só chama a própria API, com o login e o CSRF normais; as respostas aparecem com o status HTTP. Localmente, abra `http://127.0.0.1:8000/teste` (a origem precisa estar em `AUTH_ALLOWED_ORIGINS`).
+
 ## Deploy no Render
 
 As duas APIs estão publicadas em serviços separados, a partir deste mesmo repositório:
@@ -631,17 +725,22 @@ O estoque fica no SQLite próprio (`estoque.db`), que também está no disco ef�
 
 Referências: [FastAPI no Render](https://render.com/docs/deploy-fastapi), [variáveis de ambiente](https://render.com/docs/configure-environment-variables), [limitações do plano gratuito](https://render.com/docs/free) e [cookies no Postman](https://learning.postman.com/docs/use/send-requests/response-data/cookies/).
 
-## Publicação no GitHub
+## Limitações conhecidas
 
-Na raiz deste projeto, execute:
+- O plano gratuito do Render dorme após 15 min sem uso: acorde os dois serviços (`/health`) antes de usar.
+- Disco efêmero: o SQLite volta ao seed a cada deploy (aceitável para demonstração).
+- O estorno pode falhar se o Estoque cair entre a baixa e o estorno; o caso fica no log (`ESTORNO FALHOU`) para ajuste manual.
+- A chave de serviço compartilhada não expira: a rotação é manual, trocando a variável nos dois serviços.
+- Dependência da BrasilAPI: se ela cair, só o delivery fica indisponível.
+- O logout remove os cookies, mas não revoga o JWT, que vale até expirar (30 min).
 
-```bash
-git init
-git add .
-git commit -m "Cria API REST da cafeteria"
-git branch -M main
-git remote add origin https://github.com/SEU_USUARIO/NOME_DO_REPOSITORIO.git
-git push -u origin main
-```
+## Equipe e divisão do trabalho
 
-Substitua `SEU_USUARIO` e `NOME_DO_REPOSITORIO` pelos dados do repositório criado no GitHub. O arquivo `.gitignore` evita o envio do banco local e do ambiente virtual.
+Cada frente foi desenvolvida em branch própria e integrada por pull request (veja o histórico do repositório).
+
+| Integrante | Contribuição |
+| --- | --- |
+| Rafael Lira | Autenticação (JWT em cookie, CSRF, Argon2, rate limit), campo descrição, Estoque em SQLite com baixa atômica e estorno, compensação no pedido |
+| Ygor Prado | Filtros de listagem, bloqueio de pedido de produto indisponível, API de estoque e integração com produtos e pedidos, permissões por perfil |
+| Artur Schmidt | Chave de serviço entre Cafeteria e Estoque (`X-Service-Key`), documentação de apresentação |
+| Gabriel Alves | Novos campos e regras de negócio da AV1, deploy no Render e contas de demonstração, integração com a BrasilAPI, delivery no pedido, página `/teste`, README e relatório técnico |
