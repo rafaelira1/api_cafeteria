@@ -12,7 +12,7 @@ from app.database import (
     migrate_product_description,
 )
 from app.estoque import get_estoque_settings
-from app.routers import auth, orders, products, stock
+from app.routers import auth, delivery, orders, products, stock
 from app.seed import populate_database
 
 
@@ -45,6 +45,7 @@ app.include_router(stock.router)
 app.include_router(stock.painel)
 app.include_router(orders.router)
 app.include_router(auth.router)
+app.include_router(delivery.router)
 
 
 @app.get("/", tags=["Status"], summary="Apresentar a API")
