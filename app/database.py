@@ -57,3 +57,18 @@ def migrate_order_user_id() -> None:
                     "REFERENCES users(id) ON DELETE SET NULL"
                 )
             )
+
+
+def migrate_order_delivery() -> None:
+    """Adiciona as colunas de entrega em bancos que ja existem, sem perder dados."""
+    colunas = {
+        "delivery_cep": "VARCHAR(8)",
+        "delivery_number": "VARCHAR(10)",
+        "delivery_address": "VARCHAR(300)",
+        "delivery_fee": "FLOAT",
+    }
+    with engine.begin() as connection:
+        existentes = {c["name"] for c in inspect(connection).get_columns("orders")}
+        for nome, tipo in colunas.items():
+            if nome not in existentes:
+                connection.execute(text(f"ALTER TABLE orders ADD COLUMN {nome} {tipo}"))

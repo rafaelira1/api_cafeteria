@@ -1,6 +1,6 @@
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 
 
 ShortText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
@@ -47,8 +47,26 @@ class OrderBase(BaseModel):
     product_id: int = Field(gt=0, examples=[1])
 
 
+class OrderReplace(OrderBase):
+    """Corpo do PUT: substitui o pedido inteiro, sempre com mesa."""
+
+
+class DeliveryRequest(BaseModel):
+    cep: ShortText = Field(max_length=9, examples=["60811-905"])
+    number: ShortText = Field(max_length=10, examples=["1321"])
+
+
 class OrderCreate(OrderBase):
-    pass
+    """Corpo do POST: pedido de mesa (table_number) ou de delivery (delivery)."""
+
+    table_number: int | None = Field(default=None, gt=0, examples=[4])
+    delivery: DeliveryRequest | None = None
+
+    @model_validator(mode="after")
+    def exigir_mesa_ou_delivery(self):
+        if self.delivery is None and self.table_number is None:
+            raise ValueError("Informe a mesa (table_number) ou os dados de delivery.")
+        return self
 
 
 class OrderUpdate(BaseModel):
@@ -65,7 +83,16 @@ class OrderResponse(OrderBase):
     model_config = ConfigDict(from_attributes=True)
 
     id: int
+    # pedidos de delivery não têm mesa: o banco guarda 0 e a API devolve null
+    table_number: int | None = None
     total_amount: float = Field(ge=0)
+    delivery_fee: float | None = None
+    delivery_address: str | None = None
+
+    @field_validator("table_number")
+    @classmethod
+    def sem_mesa_no_delivery(cls, value):
+        return value or None
 
 
 class MessageResponse(BaseModel):

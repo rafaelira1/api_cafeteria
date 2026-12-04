@@ -76,6 +76,13 @@ class Order(Base):
         ForeignKey("products.id", ondelete="RESTRICT"), nullable=False, index=True
     )
 
+    # entrega: vazios nos pedidos de mesa e de balcão. table_number guarda 0 nos
+    # pedidos de delivery (a coluna é NOT NULL e a API devolve null nesse caso).
+    delivery_cep: Mapped[str | None] = mapped_column(String(8), nullable=True)
+    delivery_number: Mapped[str | None] = mapped_column(String(10), nullable=True)
+    delivery_address: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    delivery_fee: Mapped[float | None] = mapped_column(Float, nullable=True)
+
     # quem criou o pedido, vazio nos pedidos antigos do seed
     user_id: Mapped[int | None] = mapped_column(
         ForeignKey("users.id", ondelete="SET NULL"), nullable=True
