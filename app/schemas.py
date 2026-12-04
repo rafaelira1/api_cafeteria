@@ -70,3 +70,12 @@ class OrderResponse(OrderBase):
 
 class MessageResponse(BaseModel):
     detail: str
+
+
+class EnderecoEntregaResponse(BaseModel):
+    cep: str = Field(examples=["60811905"])
+    rua: str = Field(examples=["Avenida Washington Soares 1321"])
+    bairro: str = Field(examples=["Edson Queiroz"])
+    cidade: str = Field(examples=["Fortaleza"])
+    uf: str = Field(examples=["CE"])
+    taxa: float = Field(examples=[5.0])
